@@ -315,20 +315,24 @@ public class MainActivity extends AppCompatActivity {
         }, preferenceManager);
         recyclerView.setLayoutManager(new LinearLayoutManager(this));
         recyclerView.setAdapter(chatAdapter);
+        if (recyclerView.getItemAnimator() instanceof androidx.recyclerview.widget.SimpleItemAnimator) {
+            ((androidx.recyclerview.widget.SimpleItemAnimator) recyclerView.getItemAnimator()).setSupportsChangeAnimations(false);
+        }
 
         fabScrollToBottom = findViewById(R.id.fabScrollToBottom);
         if (fabScrollToBottom != null) {
             fabScrollToBottom.setOnClickListener(v -> {
                 isUserScrolledUp = false;
-                if (messageList != null && !messageList.isEmpty()) {
-                    recyclerView.smoothScrollToPosition(messageList.size() - 1);
-                }
+                scrollToExactBottom();
                 fabScrollToBottom.setVisibility(View.GONE);
             });
         }
 
-        // Track whether the user has scrolled up away from the bottom.
-        // This prevents auto-scroll from interrupting reading during streaming.
+        final int bottomThresholdPx = (int) (48 * getResources().getDisplayMetrics().density);
+
+        // Track whether the user has scrolled up away from the bottom using exact pixel distance.
+        // Using findLastVisibleItemPosition() breaks on tall streaming messages whose single item
+        // fills the entire screen height.
         recyclerView.addOnScrollListener(new RecyclerView.OnScrollListener() {
             @Override
             public void onScrollStateChanged(@NonNull RecyclerView rv, int newState) {
@@ -339,18 +343,27 @@ public class MainActivity extends AppCompatActivity {
 
             @Override
             public void onScrolled(@NonNull RecyclerView rv, int dx, int dy) {
-                LinearLayoutManager lm = (LinearLayoutManager) rv.getLayoutManager();
-                if (lm == null) return;
+                int totalItems = rv.getAdapter() != null ? rv.getAdapter().getItemCount() : 0;
+                if (totalItems == 0) {
+                    isUserScrolledUp = false;
+                    if (fabScrollToBottom != null) fabScrollToBottom.setVisibility(View.GONE);
+                    return;
+                }
 
-                int lastVisible = lm.findLastVisibleItemPosition();
-                int totalItems = lm.getItemCount();
-
-                // Consider "at bottom" if within 2 items of the end.
-                // This accounts for partially visible items at the edge.
-                isUserScrolledUp = lastVisible < totalItems - 2;
+                // Immediately detach auto-scroll the moment the user intentionally drags upward
+                if (isUserTouching && dy < 0) {
+                    isUserScrolledUp = true;
+                } else {
+                    boolean canScrollDown = rv.canScrollVertically(1);
+                    int offset = rv.computeVerticalScrollOffset();
+                    int extent = rv.computeVerticalScrollExtent();
+                    int range = rv.computeVerticalScrollRange();
+                    int distFromBottom = Math.max(0, range - (offset + extent));
+                    isUserScrolledUp = canScrollDown && distFromBottom > bottomThresholdPx;
+                }
 
                 if (fabScrollToBottom != null) {
-                    if (isUserScrolledUp && totalItems > 0 && recyclerView.getVisibility() == View.VISIBLE) {
+                    if (isUserScrolledUp && recyclerView.getVisibility() == View.VISIBLE) {
                         fabScrollToBottom.setVisibility(View.VISIBLE);
                     } else {
                         fabScrollToBottom.setVisibility(View.GONE);
@@ -1603,11 +1616,32 @@ public class MainActivity extends AppCompatActivity {
      * Uses scrollBy() instead of scrollToPosition() to precisely reveal the
      * bottom of tall streaming items that grow with each token.
      */
+    private void scrollToExactBottom() {
+        if (messageList == null || messageList.isEmpty()) return;
+        int lastPos = messageList.size() - 1;
+        recyclerView.scrollToPosition(lastPos);
+        recyclerView.post(() -> {
+            int pos = messageList.size() - 1;
+            if (pos < 0) return;
+            RecyclerView.ViewHolder vh = recyclerView.findViewHolderForAdapterPosition(pos);
+            if (vh != null) {
+                int itemBottom = vh.itemView.getBottom();
+                int rvVisibleBottom = recyclerView.getHeight() - recyclerView.getPaddingBottom();
+                int scrollNeeded = itemBottom - rvVisibleBottom;
+                if (scrollNeeded > 0) {
+                    recyclerView.scrollBy(0, scrollNeeded);
+                }
+            }
+        });
+    }
+
     private void smartScrollToBottom() {
         if (isUserScrolledUp || isUserTouching || messageList.isEmpty()) return;
 
-        // Post to ensure layout pass has completed before measuring
+        // Post to ensure layout pass has completed before measuring, and re-check scroll lock
+        // inside the runnable so a drag that starts mid-frame is never overridden.
         recyclerView.post(() -> {
+            if (isUserScrolledUp || isUserTouching || messageList.isEmpty()) return;
             int lastPos = messageList.size() - 1;
             RecyclerView.ViewHolder vh = recyclerView.findViewHolderForAdapterPosition(lastPos);
             if (vh != null) {
