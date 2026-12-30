@@ -13,16 +13,28 @@ set(LLAMA_BUILD_SERVER OFF CACHE INTERNAL "")
 set(LLAMA_BUILD_MTMD ON CACHE INTERNAL "")
 set(GGML_OPENMP ON CACHE INTERNAL "")
 
-# Automatically fetch llama.cpp if not present locally
-include(FetchContent)
-FetchContent_Declare(
-    llama_cpp
-    GIT_REPOSITORY https://github.com/ggerganov/llama.cpp.git
-    GIT_TAG        master
-    GIT_SHALLOW    TRUE
-    GIT_CONFIG     core.longpaths=true
-)
-FetchContent_MakeAvailable(llama_cpp)
+# Reuse a single persistent local llama.cpp checkout outside app/.cxx so
+# Gradle/AGP upgrades never trigger a fresh ~680 MB re-clone.
+set(LLAMA_CPP_PINNED_COMMIT "434ddbbc0e30522e897670681e503b797c12b7c1")
+set(LLAMA_CPP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp" CACHE PATH "Path to persistent llama.cpp checkout")
+
+if(EXISTS "${LLAMA_CPP_DIR}/CMakeLists.txt")
+    message(STATUS "Using existing local llama.cpp at ${LLAMA_CPP_DIR}")
+    set(llama_cpp_SOURCE_DIR "${LLAMA_CPP_DIR}")
+    add_subdirectory("${llama_cpp_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/llama_cpp-build")
+else()
+    message(STATUS "Local llama.cpp not found; cloning pinned commit into ${LLAMA_CPP_DIR}")
+    include(FetchContent)
+    set(FETCHCONTENT_UPDATES_DISCONNECTED ON CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+        llama_cpp
+        SOURCE_DIR     "${LLAMA_CPP_DIR}"
+        GIT_REPOSITORY https://github.com/ggerganov/llama.cpp.git
+        GIT_TAG        ${LLAMA_CPP_PINNED_COMMIT}
+        GIT_CONFIG     core.longpaths=true
+    )
+    FetchContent_MakeAvailable(llama_cpp)
+endif()
 
 add_library(
     nexv1

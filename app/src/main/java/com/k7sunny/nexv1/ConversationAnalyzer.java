@@ -94,7 +94,7 @@ public class ConversationAnalyzer {
             } else {
                 continue;
             }
-            String text = (m.getText() == null) ? "" : m.getText().trim();
+            String text = AIManager.stripThinkingBlocks(m.getText());
             if (text.isEmpty()) continue;
             if (text.length() > Config.TRANSCRIPT_MSG_CHAR_LIMIT) {
                 text = text.substring(0, Config.TRANSCRIPT_MSG_CHAR_LIMIT) + "...";
@@ -121,7 +121,6 @@ public class ConversationAnalyzer {
         String titleSystemPrompt = "Write short titles for conversations.";
 
         String instruction =
-                "/no_think\n\n" +
                 "Here is a conversation:\n\n" +
                         transcript + "\n\n" +
                         "Write a short title (2-6 words) describing the main topic of this conversation.\n" +
@@ -276,7 +275,6 @@ public class ConversationAnalyzer {
         String driftSystemPrompt = "Classify if topic changed. Reply only YES or NO.";
 
         String instruction =
-                "/no_think\n\n" +
                 "Current chat title: \"" + currentTitle + "\"\n\n" +
                         "Conversation:\n" + transcript + "\n\n" +
                         "Has the conversation moved on to a completely different subject than the title?\n" +

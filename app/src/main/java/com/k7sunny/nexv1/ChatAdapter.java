@@ -217,6 +217,13 @@ public class ChatAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
         }
 
         if (!rawText.contains("<think>")) {
+            // Handle orphan closing tag when the model's prompt template already opened <think>
+            int orphanEnd = rawText.indexOf("</think>");
+            if (orphanEnd != -1) {
+                String thinkBody = rawText.substring(0, orphanEnd).trim();
+                String after = rawText.substring(orphanEnd + 8).trim();
+                return new ParsedMessage(thinkBody, false, true, after);
+            }
             // Guard against flashing opening tag tokens during initial streaming (e.g. "<", "<th", "<think")
             if (rawText.startsWith("<") && "<think>".startsWith(rawText)) {
                 return new ParsedMessage("", true, true, "");
@@ -507,19 +514,20 @@ public class ChatAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
 
                 if (parsed.isThinking) {
                     // Actively streaming thinking: auto-open to show live reasoning tokens
-                    if (holder.tvThinkingTitle != null) {
+                    if (holder.tvThinkingTitle != null && !"Thinking...".contentEquals(holder.tvThinkingTitle.getText())) {
                         holder.tvThinkingTitle.setText("Thinking...");
                     }
                     if (holder.tvThinkingContent != null) {
                         holder.tvThinkingContent.setVisibility(View.VISIBLE);
                         markwon.setMarkdown(holder.tvThinkingContent, formatSymbols(parsed.thinkingContent));
+                        holder.lastRenderedThinkingLen = parsed.thinkingContent.length();
                     }
                     if (holder.ivThinkingChevron != null) {
                         holder.ivThinkingChevron.setRotation(180f);
                     }
                 } else {
                     // Thinking complete
-                    if (holder.tvThinkingTitle != null) {
+                    if (holder.tvThinkingTitle != null && !"Thought Process".contentEquals(holder.tvThinkingTitle.getText())) {
                         holder.tvThinkingTitle.setText("Thought Process");
                     }
                     boolean isExpanded = message.isThinkingExpanded();
@@ -529,8 +537,9 @@ public class ChatAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
                     }
                     if (holder.tvThinkingContent != null) {
                         holder.tvThinkingContent.setVisibility(isExpanded ? View.VISIBLE : View.GONE);
-                        if (isExpanded) {
+                        if (isExpanded && (!isStreaming || holder.lastRenderedThinkingLen != parsed.thinkingContent.length())) {
                             markwon.setMarkdown(holder.tvThinkingContent, formatSymbols(parsed.thinkingContent));
+                            holder.lastRenderedThinkingLen = parsed.thinkingContent.length();
                         }
                     }
                     if (holder.ivThinkingChevron != null) {
@@ -538,7 +547,7 @@ public class ChatAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
                     }
                 }
 
-                if (holder.layoutThinkingHeader != null) {
+                if (!isStreaming && holder.layoutThinkingHeader != null) {
                     holder.layoutThinkingHeader.setOnClickListener(v -> {
                         triggerHaptic(v, android.view.HapticFeedbackConstants.KEYBOARD_TAP);
                         boolean nextExpanded = !message.isThinkingExpanded();
@@ -547,6 +556,7 @@ public class ChatAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
                             holder.tvThinkingContent.setVisibility(nextExpanded ? View.VISIBLE : View.GONE);
                             if (nextExpanded) {
                                 markwon.setMarkdown(holder.tvThinkingContent, formatSymbols(parsed.thinkingContent));
+                                holder.lastRenderedThinkingLen = parsed.thinkingContent.length();
                             }
                         }
                         if (holder.ivThinkingChevron != null) {
@@ -556,6 +566,7 @@ public class ChatAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
                 }
             } else {
                 holder.cardThinkingContainer.setVisibility(View.GONE);
+                holder.lastRenderedThinkingLen = -1;
             }
         }
 
@@ -625,8 +636,11 @@ public class ChatAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
         }
 
         bindAiContent(holder, message, true);
-        bindAiModelDisplay(holder, message);
-        bindAiClickListeners(holder, message);
+        if (holder.boundStreamingMessage != message) {
+            holder.boundStreamingMessage = message;
+            bindAiModelDisplay(holder, message);
+            bindAiClickListeners(holder, message);
+        }
     }
 
     private void bindAiModelDisplay(AiViewHolder holder, Message message) {
@@ -657,6 +671,7 @@ public class ChatAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
     }
 
     private void bindAiHolder(AiViewHolder holder, Message message, int position) {
+        holder.boundStreamingMessage = null;
         bindAiModelDisplay(holder, message);
 
         if (message.getType() == Message.TYPE_TYPING) {
@@ -973,9 +988,11 @@ public class ChatAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
 
     private void copyToClipboard(Context context, String text) {
         ClipboardManager clipboard = (ClipboardManager) context.getSystemService(Context.CLIPBOARD_SERVICE);
-        ClipData clip = ClipData.newPlainText("Nex Message", text);
-        clipboard.setPrimaryClip(clip);
-        // Toast.makeText(context, "Copied to clipboard", Toast.LENGTH_SHORT).show();
+        if (clipboard != null) {
+            ClipData clip = ClipData.newPlainText("Nex Message", text);
+            clipboard.setPrimaryClip(clip);
+            Toast.makeText(context, "Copied to clipboard", Toast.LENGTH_SHORT).show();
+        }
     }
 
     private void shareText(Context context, String text) {
@@ -986,7 +1003,7 @@ public class ChatAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
             context.startActivity(Intent.createChooser(intent, "Share response"));
         } catch (Exception e) {
             e.printStackTrace();
-            // Toast.makeText(context, "Failed to share", Toast.LENGTH_SHORT).show();
+            Toast.makeText(context, "Failed to share", Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -1062,6 +1079,8 @@ public class ChatAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
         View dot2;
         View dot3;
         Animator typingAnimator;
+        Message boundStreamingMessage;
+        int lastRenderedThinkingLen = -1;
 
         AiViewHolder(View itemView) {
             super(itemView);

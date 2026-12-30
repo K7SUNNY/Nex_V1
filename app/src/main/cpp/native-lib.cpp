@@ -9,6 +9,7 @@
 #include "llama.h"
 #include "common.h"
 #include "sampling.h"
+#include "chat.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
 
@@ -29,6 +30,7 @@
 static llama_model* g_model = nullptr;
 static llama_context* g_ctx = nullptr;
 static mtmd_context* g_ctx_vision = nullptr;
+static common_chat_templates_ptr g_chat_templates;
 static std::vector<llama_token> g_last_tokens;
 static std::recursive_mutex g_mutex;
 static std::atomic<bool> g_cancel_inference{false};
@@ -142,18 +144,19 @@ static void throw_java_exception(JNIEnv* env, const char* message) {
     }
 }
 
-// Helper: check for stop patterns
+// Helper: check for stop patterns in the trailing window only (O(1) per token)
 static bool check_stop_patterns(std::string& response) {
     static const std::vector<std::string> stops = {
         "<|user|>", "<|assistant|>", "<|system|>",
         "<|endoftext|>", "</s>", "<|end|>",
         "<|im_start|>", "<|im_end|>", "<|eot_id|>",
-        "<|vision_start|>", "<|vision_end|>",
-        "User:", "Assistant:", "Instruction:"
+        "<|vision_start|>", "<|vision_end|>"
     };
+    const size_t window = 64;
+    const size_t start = response.size() > window ? response.size() - window : 0;
     size_t earliest = std::string::npos;
     for (const auto& s : stops) {
-        size_t pos = response.find(s);
+        size_t pos = response.find(s, start);
         if (pos != std::string::npos && pos < earliest) {
             earliest = pos;
         }
@@ -163,6 +166,232 @@ static bool check_stop_patterns(std::string& response) {
         return true;
     }
     return false;
+}
+
+// Helper: format chat messages using the model's Jinja chat template (with enable_thinking control),
+// falling back cleanly to legacy llama_chat_apply_template if needed.
+static std::string format_chat_prompt(
+        const std::vector<std::string>& role_store,
+        const std::vector<std::string>& content_store,
+        bool enable_thinking) {
+    // 1. Preferred path: Jinja template via common_chat_templates (supports Qwen3/Qwen3.5 enable_thinking)
+    if (g_chat_templates) {
+        try {
+            common_chat_templates_inputs inputs;
+            inputs.use_jinja = true;
+            inputs.add_generation_prompt = true;
+            inputs.enable_thinking = enable_thinking;
+            inputs.messages.reserve(role_store.size());
+            for (size_t i = 0; i < role_store.size(); i++) {
+                common_chat_msg msg;
+                msg.role = role_store[i];
+                msg.content = content_store[i];
+                inputs.messages.push_back(std::move(msg));
+            }
+            common_chat_params params = common_chat_templates_apply(g_chat_templates.get(), inputs);
+            if (!params.prompt.empty()) {
+                return params.prompt;
+            }
+        } catch (const std::exception& e) {
+            LOGE("common_chat_templates_apply failed, falling back to legacy template: %s", e.what());
+        } catch (...) {
+            LOGE("common_chat_templates_apply threw unknown exception, falling back to legacy template");
+        }
+    }
+
+    // 2. Fallback path: legacy C template formatter
+    std::vector<llama_chat_message> messages(role_store.size());
+    for (size_t i = 0; i < role_store.size(); i++) {
+        messages[i].role = role_store[i].c_str();
+        messages[i].content = content_store[i].c_str();
+    }
+
+    int32_t prompt_len = llama_chat_apply_template(
+        nullptr, messages.data(), messages.size(), true, nullptr, 0);
+
+    if (prompt_len < 0) {
+        LOGE("llama_chat_apply_template failed, code: %d", prompt_len);
+        throw std::runtime_error("llama_chat_apply_template failed");
+    }
+
+    std::vector<char> buf(prompt_len + 1, 0);
+    llama_chat_apply_template(
+        nullptr, messages.data(), messages.size(), true, buf.data(), buf.size());
+
+    std::string prompt(buf.data(), prompt_len);
+
+    // If thinking is disabled on a ChatML/Qwen3-style template, pre-close an empty think block
+    if (!enable_thinking) {
+        static const std::string chatml_assistant = "<|im_start|>assistant\n";
+        if (prompt.size() >= chatml_assistant.size() &&
+            prompt.compare(prompt.size() - chatml_assistant.size(), chatml_assistant.size(), chatml_assistant) == 0) {
+            prompt += "<think>\n\n</think>\n\n";
+        }
+    }
+    return prompt;
+}
+
+// Helper: true when the formatted generation prompt ends with an unclosed <think> tag
+// (e.g., Qwen3 / Qwen3.5 Jinja templates with enable_thinking=true append "<|im_start|>assistant\n<think>\n").
+static bool prompt_opens_thinking(const std::string& prompt) {
+    size_t end = prompt.size();
+    while (end > 0 && (prompt[end - 1] == '\n' || prompt[end - 1] == '\r' ||
+                       prompt[end - 1] == ' ' || prompt[end - 1] == '\t')) {
+        end--;
+    }
+    static const std::string tag = "<think>";
+    return end >= tag.size() && prompt.compare(end - tag.size(), tag.size(), tag) == 0;
+}
+
+// Helper: choose sampling params tuned for Qwen3.5 thinking vs non-thinking mode
+static common_params_sampling make_sampling_params(float temperature, bool thinking_mode) {
+    common_params_sampling sparams;
+    if (thinking_mode) {
+        sparams.temp            = std::min(temperature, 0.6f);
+        sparams.top_k           = 20;
+        sparams.top_p           = 0.95f;
+        sparams.min_p           = 0.0f;
+        sparams.penalty_repeat  = 1.0f;  // Avoid disrupting thought chains / causing rambling
+        sparams.penalty_present = 1.5f;  // Discourage endless self-doubt loops
+        sparams.penalty_last_n  = 64;
+    } else {
+        sparams.temp            = temperature;
+        sparams.top_k           = 40;
+        sparams.top_p           = 0.90f;
+        sparams.min_p           = 0.05f;
+        sparams.penalty_repeat  = 1.15f;
+        sparams.penalty_present = 0.0f;
+        sparams.penalty_last_n  = 64;
+    }
+    return sparams;
+}
+
+static jclass g_string_class = nullptr;
+static jmethodID g_string_utf8_ctor = nullptr;
+static jstring g_utf8_charset = nullptr;
+
+// Helper: safe UTF-8 -> java.lang.String conversion (handles 4-byte emojis/symbols without Modified-UTF-8 aborts)
+static jstring utf8_to_jstring(JNIEnv* env, const std::string& str) {
+    if (str.empty()) {
+        return env->NewStringUTF("");
+    }
+    if (!g_string_class || !g_string_utf8_ctor || !g_utf8_charset) {
+        jclass localStrClass = env->FindClass("java/lang/String");
+        if (!localStrClass) return nullptr;
+        jmethodID ctor = env->GetMethodID(localStrClass, "<init>", "([BLjava/lang/String;)V");
+        jstring localCharset = env->NewStringUTF("UTF-8");
+        if (!ctor || !localCharset) {
+            if (localCharset) env->DeleteLocalRef(localCharset);
+            env->DeleteLocalRef(localStrClass);
+            return nullptr;
+        }
+        if (!g_string_class) g_string_class = static_cast<jclass>(env->NewGlobalRef(localStrClass));
+        g_string_utf8_ctor = ctor;
+        if (!g_utf8_charset) g_utf8_charset = static_cast<jstring>(env->NewGlobalRef(localCharset));
+        env->DeleteLocalRef(localCharset);
+        env->DeleteLocalRef(localStrClass);
+    }
+
+    jbyteArray bytes = env->NewByteArray(static_cast<jsize>(str.size()));
+    if (!bytes) return nullptr;
+    env->SetByteArrayRegion(bytes, 0, static_cast<jsize>(str.size()), reinterpret_cast<const jbyte*>(str.data()));
+    jstring result = static_cast<jstring>(env->NewObject(g_string_class, g_string_utf8_ctor, bytes, g_utf8_charset));
+    env->DeleteLocalRef(bytes);
+    return result;
+}
+
+// Helper: emit a UTF-8 string directly to the Java onToken callback
+static void emit_token_string(JNIEnv* env, jobject jcallback, jmethodID onTokenMethod, const std::string& str) {
+    if (str.empty()) return;
+    jstring jstr = utf8_to_jstring(env, str);
+    if (jstr) {
+        env->CallVoidMethod(jcallback, onTokenMethod, jstr);
+        env->DeleteLocalRef(jstr);
+    }
+}
+
+// RAII guard: snapshots seq 0 KV/recurrent state before a short auxiliary inference
+// (title, topic drift, memory extraction) and restores it afterward so chat turns stay fast.
+struct KvSnapshotGuard {
+    llama_context* ctx = nullptr;
+    std::vector<uint8_t> data;
+    std::vector<llama_token> tokens;
+    size_t copied = 0;
+    bool active = false;
+
+    KvSnapshotGuard(llama_context* ctx_, bool enable) : ctx(ctx_) {
+        if (!enable || !ctx || g_last_tokens.empty()) return;
+        constexpr size_t MAX_SNAPSHOT_BYTES = 64u * 1024u * 1024u; // 64 MB cap for mobile RAM safety
+        size_t sz = llama_state_seq_get_size(ctx, 0);
+        if (sz == 0 || sz > MAX_SNAPSHOT_BYTES) {
+            LOG_CACHE("Skipping KV snapshot (size=%zu bytes, cap=%zu)", sz, MAX_SNAPSHOT_BYTES);
+            return;
+        }
+        try {
+            data.resize(sz);
+            copied = llama_state_seq_get_data(ctx, data.data(), data.size(), 0);
+            if (copied > 0) {
+                tokens = g_last_tokens;
+                active = true;
+                LOG_CACHE("Saved KV snapshot (%zu tokens, %zu bytes)", tokens.size(), copied);
+            } else {
+                data.clear();
+            }
+        } catch (const std::bad_alloc&) {
+            data.clear();
+            LOG_CACHE("KV snapshot skipped due to OOM");
+        }
+    }
+
+    ~KvSnapshotGuard() {
+        if (!active || !ctx) return;
+        llama_memory_clear(llama_get_memory(ctx), true);
+        size_t restored = llama_state_seq_set_data(ctx, data.data(), copied, 0);
+        if (restored > 0) {
+            g_last_tokens = std::move(tokens);
+            LOG_CACHE("Restored KV snapshot (%zu tokens, %zu bytes)", g_last_tokens.size(), restored);
+        } else {
+            g_last_tokens.clear();
+            LOG_CACHE("Failed to restore KV snapshot — cleared cache");
+        }
+    }
+
+    KvSnapshotGuard(const KvSnapshotGuard&) = delete;
+    KvSnapshotGuard& operator=(const KvSnapshotGuard&) = delete;
+};
+
+// Helper: decode a forced "\n\n</think>\n\n" closing sequence so the model immediately produces its final answer
+static bool force_close_thinking(
+        JNIEnv* env, jobject jcallback, jmethodID onTokenMethod,
+        std::string& response, Utf8Buffer& utf8_buffer,
+        std::vector<llama_token>* current_tokens, llama_pos& pos,
+        common_sampler* sampler) {
+    static const std::string close_str = "\n\n</think>\n\n";
+    std::string pending = utf8_buffer.flush();
+    if (!pending.empty()) {
+        emit_token_string(env, jcallback, onTokenMethod, pending);
+    }
+
+    std::vector<llama_token> close_tokens = common_tokenize(g_ctx, close_str, false, true);
+    if (close_tokens.empty()) return false;
+    if (pos + (llama_pos)close_tokens.size() + 16 >= llama_n_ctx(g_ctx)) return false;
+
+    llama_batch_raii close_batch(close_tokens.size(), 0, 1);
+    for (size_t j = 0; j < close_tokens.size(); j++) {
+        bool is_last = (j == close_tokens.size() - 1);
+        common_batch_add(close_batch.batch, close_tokens[j], pos++, {0}, is_last);
+        if (current_tokens) current_tokens->push_back(close_tokens[j]);
+        common_sampler_accept(sampler, close_tokens[j], true);
+    }
+
+    if (llama_decode(g_ctx, close_batch.batch) != 0) {
+        LOGE("Failed to decode forced </think> close tokens");
+        return false;
+    }
+
+    response += close_str;
+    emit_token_string(env, jcallback, onTokenMethod, close_str);
+    return true;
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -206,6 +435,7 @@ Java_com_k7sunny_nexv1_AIManager_initNative(JNIEnv* env, jclass) {
 
 static void free_resources() {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    g_chat_templates.reset();
     if (g_ctx_vision) {
         mtmd_free(g_ctx_vision);
         g_ctx_vision = nullptr;
@@ -250,9 +480,17 @@ Java_com_k7sunny_nexv1_AIManager_loadModelNative(JNIEnv* env, jclass, jstring mo
             throw std::runtime_error("llama_model_load_from_file failed (returned nullptr)");
         }
 
-        // Log the chat template embedded in the GGUF
+        // Log the chat template embedded in the GGUF and initialize Jinja template engine
         const char* model_tmpl = llama_model_chat_template(g_model, nullptr);
         LOG_MODEL("GGUF chat template: %s", model_tmpl ? model_tmpl : "NONE");
+        try {
+            g_chat_templates = common_chat_templates_init(g_model, "");
+            LOG_MODEL("Jinja chat templates initialized (supports_enable_thinking=%d)",
+                      g_chat_templates && common_chat_templates_support_enable_thinking(g_chat_templates.get()) ? 1 : 0);
+        } catch (const std::exception& e) {
+            LOGE("common_chat_templates_init failed: %s (will use fallback formatter)", e.what());
+            g_chat_templates.reset();
+        }
 
         // Log EOS token info
         const llama_vocab* vocab = llama_model_get_vocab(g_model);
@@ -272,6 +510,8 @@ Java_com_k7sunny_nexv1_AIManager_loadModelNative(JNIEnv* env, jclass, jstring mo
         ctx_params.n_threads = num_threads;
         ctx_params.n_threads_batch = num_threads;
         ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        ctx_params.type_k = GGML_TYPE_Q8_0;
+        ctx_params.type_v = GGML_TYPE_Q8_0;
 
         g_ctx = llama_init_from_model(g_model, ctx_params);
 
@@ -342,6 +582,8 @@ Java_com_k7sunny_nexv1_AIManager_loadVisionModelNative(
         ctx_params.n_threads = num_threads;
         ctx_params.n_threads_batch = num_threads;
         ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        ctx_params.type_k = GGML_TYPE_Q8_0;
+        ctx_params.type_v = GGML_TYPE_Q8_0;
 
         g_ctx = llama_init_from_model(g_model, ctx_params);
         if (!g_ctx) {
@@ -359,6 +601,15 @@ Java_com_k7sunny_nexv1_AIManager_loadVisionModelNative(
         g_ctx_vision = mtmd_init_from_file(p_path, g_model, mparams);
         if (!g_ctx_vision) {
             throw std::runtime_error("mtmd_init_from_file failed to load vision projector (mmproj)");
+        }
+
+        try {
+            g_chat_templates = common_chat_templates_init(g_model, "");
+            LOG_MODEL("Vision Jinja chat templates initialized (supports_enable_thinking=%d)",
+                      g_chat_templates && common_chat_templates_support_enable_thinking(g_chat_templates.get()) ? 1 : 0);
+        } catch (const std::exception& e) {
+            LOGE("common_chat_templates_init failed for vision model: %s", e.what());
+            g_chat_templates.reset();
         }
 
         env->ReleaseStringUTFChars(model_path, m_path);
@@ -393,6 +644,8 @@ Java_com_k7sunny_nexv1_AIManager_runInferenceNative(
     jobjectArray jcontents,
     jint max_tokens,
     jfloat temperature,
+    jboolean enable_thinking,
+    jboolean preserve_cache,
     jobject jcallback) {
 
     jclass callbackClass = nullptr;
@@ -492,31 +745,11 @@ Java_com_k7sunny_nexv1_AIManager_runInferenceNative(
         }
         acquired_content_strings.clear();
 
-        // Build llama_chat_message array
-        std::vector<llama_chat_message> messages(role_store.size());
-        for (size_t i = 0; i < role_store.size(); i++) {
-            messages[i].role    = role_store[i].c_str();
-            messages[i].content = content_store[i].c_str();
-        }
+        // ---- Apply chat template (with enable_thinking control) ----
+        std::string prompt = format_chat_prompt(role_store, content_store, enable_thinking == JNI_TRUE);
 
-        // ---- Apply chat template ----
-        const char* tmpl_to_use = nullptr;
-
-        int32_t prompt_len = llama_chat_apply_template(
-            tmpl_to_use, messages.data(), messages.size(), true, nullptr, 0);
-
-        if (prompt_len < 0) {
-            LOGE("llama_chat_apply_template failed, code: %d", prompt_len);
-            throw std::runtime_error("llama_chat_apply_template failed");
-        }
-
-        std::vector<char> buf(prompt_len + 1, 0);
-        llama_chat_apply_template(
-            tmpl_to_use, messages.data(), messages.size(), true, buf.data(), buf.size());
-
-        std::string prompt(buf.data(), prompt_len);
-
-        LOG_PROMPT("Formatted prompt (%d chars):\n%s", (int)prompt.size(), prompt.c_str());
+        LOG_PROMPT("Formatted prompt (thinking=%d, %d chars):\n%s",
+                   enable_thinking == JNI_TRUE ? 1 : 0, (int)prompt.size(), prompt.c_str());
 
         // Tokenize full prompt
         std::vector<llama_token> all_tokens = common_tokenize(g_ctx, prompt, true, true);
@@ -541,31 +774,45 @@ Java_com_k7sunny_nexv1_AIManager_runInferenceNative(
             all_tokens = clamped_tokens;
         }
 
+        // Snapshot KV/recurrent state if this is a short auxiliary task (title/drift/memory)
+        KvSnapshotGuard kv_snapshot(g_ctx, preserve_cache == JNI_TRUE);
+
         // ---- SMART KV CACHE REUSE (Token-based) ----
 
         int n_past = 0;
-        // Compare token by token to find common prefix
-        size_t max_reuse = std::min(all_tokens.size(), g_last_tokens.size());
-        while (n_past < (int)max_reuse && all_tokens[n_past] == g_last_tokens[n_past]) {
-            n_past++;
-        }
-
-        // Only attempt KV cache reuse if prefix is meaningful (>= 16 tokens)
-        // and llama_memory_seq_rm succeeds in removing the suffix.
         bool cache_reused = false;
-        if (n_past >= 16) {
-            if (llama_memory_seq_rm(llama_get_memory(g_ctx), 0, n_past, -1)) {
-                LOG_CACHE("Reusing KV cache: %d tokens", n_past);
-                cache_reused = true;
-            } else {
-                LOG_CACHE("Partial KV cache removal not supported, clearing cache");
+        if (preserve_cache != JNI_TRUE) {
+            // Compare token by token to find common prefix
+            size_t max_reuse = std::min(all_tokens.size(), g_last_tokens.size());
+            while (n_past < (int)max_reuse && all_tokens[n_past] == g_last_tokens[n_past]) {
+                n_past++;
+            }
+
+            // Only attempt KV cache reuse if prefix is meaningful (>= 16 tokens)
+            if (n_past >= 16) {
+                if (n_past == (int)g_last_tokens.size() && n_past < (int)all_tokens.size()) {
+                    // Strict prefix match with no stale suffix to trim — skip llama_memory_seq_rm
+                    // (critical for hybrid recurrent models like Qwen3.5 where seq_rm returns false).
+                    LOG_CACHE("Reusing full KV cache prefix: %d tokens (no trim needed)", n_past);
+                    cache_reused = true;
+                } else if (n_past < (int)all_tokens.size() &&
+                           llama_memory_seq_rm(llama_get_memory(g_ctx), 0, n_past, -1)) {
+                    LOG_CACHE("Reusing KV cache: %d tokens", n_past);
+                    cache_reused = true;
+                } else {
+                    LOG_CACHE("Partial KV cache removal not supported (matched %d/%zu cached tokens), clearing cache",
+                              n_past, g_last_tokens.size());
+                }
             }
         }
 
         if (!cache_reused) {
             n_past = 0;
             llama_memory_clear(llama_get_memory(g_ctx), true);
-            LOG_CACHE("Cache cleared — no common prefix or full refresh");
+            LOG_CACHE(preserve_cache == JNI_TRUE
+                      ? "Temp cache clear for short auxiliary inference (snapshot active=%d)"
+                      : "Cache cleared — no common prefix or full refresh",
+                      kv_snapshot.active ? 1 : 0);
         }
 
         // Tokens we actually need to decode
@@ -598,23 +845,27 @@ Java_com_k7sunny_nexv1_AIManager_runInferenceNative(
                     g_last_tokens.clear();
                     throw std::runtime_error("llama_decode failed during prompt evaluation");
                 }
-                std::this_thread::yield();
             }
             LOG_INFER("Prompt decode took %lld ms", (long long)((ggml_time_us() - start_eval) / 1000));
         }
 
-        common_params_sampling sparams;
-        sparams.temp           = temperature;
-        sparams.top_k          = 40;
-        sparams.top_p          = 0.90f;
-        sparams.min_p          = 0.05f;
-        sparams.penalty_repeat = 1.15f;
-        sparams.penalty_last_n = 64;
+        bool in_thinking = prompt_opens_thinking(prompt);
+        bool thinking_closed = false;
+        int thinking_tokens = 0;
+        const int thinking_budget = std::min(384, std::max(128, (int)max_tokens / 3));
 
+        common_params_sampling sparams = make_sampling_params(temperature, enable_thinking == JNI_TRUE || in_thinking);
         common_sampler_raii sampler_wrapper(g_model, sparams);
 
         std::string response;
         Utf8Buffer utf8_buffer;
+        if (in_thinking) {
+            // Mirror the prompt's pre-opened <think> tag into the stream so UI renders the accordion card
+            static const std::string open_tag = "<think>\n";
+            response += open_tag;
+            emit_token_string(env, jcallback, onTokenMethod, open_tag);
+        }
+
         llama_token token = common_sampler_sample(sampler_wrapper.sampler, g_ctx, -1);
         common_sampler_accept(sampler_wrapper.sampler, token, true);
 
@@ -641,10 +892,21 @@ Java_com_k7sunny_nexv1_AIManager_runInferenceNative(
             // Stream safe valid UTF-8 token piece back to Java
             std::string safe_piece = utf8_buffer.process(piece);
             if (!safe_piece.empty()) {
-                jstring jpiece = env->NewStringUTF(safe_piece.c_str());
-                if (jpiece) {
-                    env->CallVoidMethod(jcallback, onTokenMethod, jpiece);
-                    env->DeleteLocalRef(jpiece);
+                emit_token_string(env, jcallback, onTokenMethod, safe_piece);
+            }
+
+            // Track <think>...</think> state in trailing window
+            size_t scan_start = response.size() > 64 ? response.size() - 64 : 0;
+            if (!in_thinking && !thinking_closed && response.find("<think>", scan_start) != std::string::npos) {
+                in_thinking = true;
+            }
+            if (in_thinking) {
+                if (response.find("</think>", scan_start) != std::string::npos) {
+                    in_thinking = false;
+                    thinking_closed = true;
+                    LOG_INFER("Model closed </think> naturally after %d thinking tokens", thinking_tokens);
+                } else {
+                    thinking_tokens++;
                 }
             }
 
@@ -664,6 +926,18 @@ Java_com_k7sunny_nexv1_AIManager_runInferenceNative(
                 break;
             }
 
+            // Hard-cap thinking tokens so small models always conclude and write their answer
+            if (in_thinking && thinking_tokens >= thinking_budget) {
+                LOG_INFER("Thinking budget (%d tokens) reached — forcing </think> close", thinking_budget);
+                llama_pos pos = (llama_pos)n_cur;
+                if (force_close_thinking(env, jcallback, onTokenMethod, response, utf8_buffer,
+                                         &current_tokens, pos, sampler_wrapper.sampler)) {
+                    n_cur = (int)pos;
+                    in_thinking = false;
+                    thinking_closed = true;
+                }
+            }
+
             token = common_sampler_sample(sampler_wrapper.sampler, g_ctx, -1);
             common_sampler_accept(sampler_wrapper.sampler, token, true);
             n_predict++;
@@ -672,24 +946,22 @@ Java_com_k7sunny_nexv1_AIManager_runInferenceNative(
         // Flush any remaining valid or trailing bytes
         std::string remaining_piece = utf8_buffer.flush();
         if (!remaining_piece.empty()) {
-            jstring jpiece = env->NewStringUTF(remaining_piece.c_str());
-            if (jpiece) {
-                env->CallVoidMethod(jcallback, onTokenMethod, jpiece);
-                env->DeleteLocalRef(jpiece);
-            }
+            emit_token_string(env, jcallback, onTokenMethod, remaining_piece);
         }
 
-        if (cache_valid) {
-            g_last_tokens = current_tokens;
-        } else {
-            g_last_tokens.clear();
-            llama_memory_clear(llama_get_memory(g_ctx), true);
+        if (preserve_cache != JNI_TRUE) {
+            if (cache_valid) {
+                g_last_tokens = current_tokens;
+            } else {
+                g_last_tokens.clear();
+                llama_memory_clear(llama_get_memory(g_ctx), true);
+            }
         }
 
         LOG_INFER("Generated %d tokens, response length: %zu chars", n_predict, response.length());
 
         if (callbackClass) env->DeleteLocalRef(callbackClass);
-        return env->NewStringUTF(response.c_str());
+        return utf8_to_jstring(env, response);
     } catch (const std::exception& e) {
         LOGE("Exception in runInferenceNative: %s", e.what());
         if (sys_cstr && jsystemPrompt) {
@@ -705,7 +977,7 @@ Java_com_k7sunny_nexv1_AIManager_runInferenceNative(
         }
         if (callbackClass) env->DeleteLocalRef(callbackClass);
         throw_java_exception(env, (std::string("Native error in runInferenceNative: ") + e.what()).c_str());
-        return env->NewStringUTF("Error: Native exception occurred");
+        return nullptr;
     } catch (...) {
         LOGE("Unknown exception in runInferenceNative");
         if (sys_cstr && jsystemPrompt) {
@@ -721,7 +993,7 @@ Java_com_k7sunny_nexv1_AIManager_runInferenceNative(
         }
         if (callbackClass) env->DeleteLocalRef(callbackClass);
         throw_java_exception(env, "Unknown native exception in runInferenceNative");
-        return env->NewStringUTF("Error: Unknown native exception occurred");
+        return nullptr;
     }
 }
 
@@ -734,19 +1006,20 @@ Java_com_k7sunny_nexv1_AIManager_runVisionInferenceNative(
     jstring jimagePath,
     jint max_tokens,
     jfloat temperature,
+    jboolean enable_thinking,
     jobject jcallback) {
 
     // If no image path provided, delegate directly to text inference
     if (!jimagePath) {
         return Java_com_k7sunny_nexv1_AIManager_runInferenceNative(
-            env, clazz, jsystemPrompt, jroles, jcontents, max_tokens, temperature, jcallback);
+            env, clazz, jsystemPrompt, jroles, jcontents, max_tokens, temperature, enable_thinking, JNI_FALSE, jcallback);
     }
 
     const char* img_cstr = env->GetStringUTFChars(jimagePath, nullptr);
     if (!img_cstr || std::string(img_cstr).empty()) {
         if (img_cstr) env->ReleaseStringUTFChars(jimagePath, img_cstr);
         return Java_com_k7sunny_nexv1_AIManager_runInferenceNative(
-            env, clazz, jsystemPrompt, jroles, jcontents, max_tokens, temperature, jcallback);
+            env, clazz, jsystemPrompt, jroles, jcontents, max_tokens, temperature, enable_thinking, JNI_FALSE, jcallback);
     }
 
     std::string image_path(img_cstr);
@@ -855,28 +1128,10 @@ Java_com_k7sunny_nexv1_AIManager_runVisionInferenceNative(
         }
         acquired_content_strings.clear();
 
-        std::vector<llama_chat_message> messages(role_store.size());
-        for (size_t i = 0; i < role_store.size(); i++) {
-            messages[i].role    = role_store[i].c_str();
-            messages[i].content = content_store[i].c_str();
-        }
-
-        // Apply template
-        const char* tmpl_to_use = nullptr;
-        int32_t prompt_len = llama_chat_apply_template(
-            tmpl_to_use, messages.data(), messages.size(), true, nullptr, 0);
-
-        if (prompt_len < 0) {
-            LOGE("llama_chat_apply_template failed for vision prompt, code: %d", prompt_len);
-            throw std::runtime_error("llama_chat_apply_template failed for vision prompt");
-        }
-
-        std::vector<char> buf(prompt_len + 1, 0);
-        llama_chat_apply_template(
-            tmpl_to_use, messages.data(), messages.size(), true, buf.data(), buf.size());
-
-        std::string prompt(buf.data(), prompt_len);
-        LOG_PROMPT("Vision formatted prompt (%d chars):\n%s", (int)prompt.size(), prompt.c_str());
+        // Apply template (with enable_thinking control)
+        std::string prompt = format_chat_prompt(role_store, content_store, enable_thinking == JNI_TRUE);
+        LOG_PROMPT("Vision formatted prompt (thinking=%d, %d chars):\n%s",
+                   enable_thinking == JNI_TRUE ? 1 : 0, (int)prompt.size(), prompt.c_str());
 
         // Load media bitmap using mtmd helper
         LOG_INFER("Loading image from file: %s", image_path.c_str());
@@ -937,18 +1192,22 @@ Java_com_k7sunny_nexv1_AIManager_runVisionInferenceNative(
         LOG_INFER("Vision prompt evaluated successfully. Starting generation from pos %d", (int)n_past);
 
         // Sampler setup
-        common_params_sampling sparams;
-        sparams.temp           = temperature;
-        sparams.top_k          = 40;
-        sparams.top_p          = 0.90f;
-        sparams.min_p          = 0.05f;
-        sparams.penalty_repeat = 1.15f;
-        sparams.penalty_last_n = 64;
+        bool in_thinking = prompt_opens_thinking(prompt);
+        bool thinking_closed = false;
+        int thinking_tokens = 0;
+        const int thinking_budget = std::min(384, std::max(128, (int)max_tokens / 3));
 
+        common_params_sampling sparams = make_sampling_params(temperature, enable_thinking == JNI_TRUE || in_thinking);
         common_sampler_raii sampler_wrapper(g_model, sparams);
 
         std::string response;
         Utf8Buffer utf8_buffer;
+        if (in_thinking) {
+            static const std::string open_tag = "<think>\n";
+            response += open_tag;
+            emit_token_string(env, jcallback, onTokenMethod, open_tag);
+        }
+
         llama_token token = common_sampler_sample(sampler_wrapper.sampler, g_ctx, -1);
         common_sampler_accept(sampler_wrapper.sampler, token, true);
 
@@ -970,10 +1229,19 @@ Java_com_k7sunny_nexv1_AIManager_runVisionInferenceNative(
             // Stream safe valid UTF-8 token piece back to Java
             std::string safe_piece = utf8_buffer.process(piece);
             if (!safe_piece.empty()) {
-                jstring jpiece = env->NewStringUTF(safe_piece.c_str());
-                if (jpiece) {
-                    env->CallVoidMethod(jcallback, onTokenMethod, jpiece);
-                    env->DeleteLocalRef(jpiece);
+                emit_token_string(env, jcallback, onTokenMethod, safe_piece);
+            }
+
+            size_t scan_start = response.size() > 64 ? response.size() - 64 : 0;
+            if (!in_thinking && !thinking_closed && response.find("<think>", scan_start) != std::string::npos) {
+                in_thinking = true;
+            }
+            if (in_thinking) {
+                if (response.find("</think>", scan_start) != std::string::npos) {
+                    in_thinking = false;
+                    thinking_closed = true;
+                } else {
+                    thinking_tokens++;
                 }
             }
 
@@ -990,6 +1258,15 @@ Java_com_k7sunny_nexv1_AIManager_runVisionInferenceNative(
                 break;
             }
 
+            if (in_thinking && thinking_tokens >= thinking_budget) {
+                LOG_INFER("Vision thinking budget (%d tokens) reached — forcing </think> close", thinking_budget);
+                if (force_close_thinking(env, jcallback, onTokenMethod, response, utf8_buffer,
+                                         nullptr, cur_pos, sampler_wrapper.sampler)) {
+                    in_thinking = false;
+                    thinking_closed = true;
+                }
+            }
+
             token = common_sampler_sample(sampler_wrapper.sampler, g_ctx, -1);
             common_sampler_accept(sampler_wrapper.sampler, token, true);
             n_predict++;
@@ -998,17 +1275,13 @@ Java_com_k7sunny_nexv1_AIManager_runVisionInferenceNative(
         // Flush any remaining valid or trailing bytes
         std::string remaining_piece = utf8_buffer.flush();
         if (!remaining_piece.empty()) {
-            jstring jpiece = env->NewStringUTF(remaining_piece.c_str());
-            if (jpiece) {
-                env->CallVoidMethod(jcallback, onTokenMethod, jpiece);
-                env->DeleteLocalRef(jpiece);
-            }
+            emit_token_string(env, jcallback, onTokenMethod, remaining_piece);
         }
 
         LOG_INFER("Vision generated %d tokens, response: %zu chars", n_predict, response.length());
 
         if (callbackClass) env->DeleteLocalRef(callbackClass);
-        return env->NewStringUTF(response.c_str());
+        return utf8_to_jstring(env, response);
     } catch (const std::exception& e) {
         LOGE("Exception in runVisionInferenceNative: %s", e.what());
         if (sys_cstr && jsystemPrompt) env->ReleaseStringUTFChars(jsystemPrompt, sys_cstr);
@@ -1022,7 +1295,7 @@ Java_com_k7sunny_nexv1_AIManager_runVisionInferenceNative(
         }
         if (callbackClass) env->DeleteLocalRef(callbackClass);
         throw_java_exception(env, (std::string("Native error in runVisionInferenceNative: ") + e.what()).c_str());
-        return env->NewStringUTF("Error: Native vision inference failed");
+        return nullptr;
     } catch (...) {
         LOGE("Unknown exception in runVisionInferenceNative");
         if (sys_cstr && jsystemPrompt) env->ReleaseStringUTFChars(jsystemPrompt, sys_cstr);
@@ -1036,7 +1309,7 @@ Java_com_k7sunny_nexv1_AIManager_runVisionInferenceNative(
         }
         if (callbackClass) env->DeleteLocalRef(callbackClass);
         throw_java_exception(env, "Unknown native exception in runVisionInferenceNative");
-        return env->NewStringUTF("Error: Unknown native vision exception occurred");
+        return nullptr;
     }
 }
 

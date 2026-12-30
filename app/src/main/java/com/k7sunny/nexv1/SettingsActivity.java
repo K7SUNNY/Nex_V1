@@ -1,14 +1,6 @@
 package com.k7sunny.nexv1;
 
-import android.app.DownloadManager;
-import android.content.BroadcastReceiver;
-import android.content.Context;
-import android.content.Intent;
-import android.content.IntentFilter;
-import android.database.Cursor;
 import android.os.Bundle;
-import android.os.Handler;
-import android.os.Looper;
 import android.util.Log;
 import android.view.View;
 import android.widget.EditText;
@@ -35,7 +27,10 @@ public class SettingsActivity extends AppCompatActivity {
 
     private PreferenceManager preferenceManager;
     private ModelManager modelManager;
-    private long currentDownloadId = -1;
+    private ModelDownloadCoordinator downloadCoordinator;
+    private AIManager aiManager;
+    private ModelDownloadCoordinator.Status lastHandledDownloadStatus = ModelDownloadCoordinator.Status.IDLE;
+    private final ModelDownloadCoordinator.Listener downloadListener = this::onDownloadStateChanged;
 
     private ModelAdapter modelAdapter;
 
@@ -45,10 +40,8 @@ public class SettingsActivity extends AppCompatActivity {
     private TextView tvDownloadStatus;
     private LinearProgressIndicator pbDownloadProgress;
     private MaterialButton btnActionDownload;
+    private MaterialButton btnCancelDownload;
 
-    private final Handler progressHandler = new Handler(Looper.getMainLooper());
-    private Runnable progressPoller;
-    private static final int PROGRESS_POLL_INTERVAL_MS = 1000;
     private static final String TAG_DOWNLOAD = "SettingsDownload";
 
     private TextView tvPersonaSummary;
@@ -58,6 +51,7 @@ public class SettingsActivity extends AppCompatActivity {
     private Slider sliderTemperature;
     private TextView tvContextWindowVal;
     private Slider sliderContextWindow;
+    private TextView tvThinkingModeVal;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -67,6 +61,14 @@ public class SettingsActivity extends AppCompatActivity {
 
         preferenceManager = new PreferenceManager(this);
         modelManager = new ModelManager(this);
+        if (getApplication() instanceof NexApplication) {
+            NexApplication app = (NexApplication) getApplication();
+            downloadCoordinator = app.getDownloadCoordinator();
+            aiManager = app.getAiManager();
+        } else {
+            downloadCoordinator = new ModelDownloadCoordinator(this);
+            aiManager = null;
+        }
 
         tvPersonaSummary = findViewById(R.id.tv_persona_summary);
         tvMaxTokensVal = findViewById(R.id.tv_max_tokens_val);
@@ -75,6 +77,11 @@ public class SettingsActivity extends AppCompatActivity {
         sliderTemperature = findViewById(R.id.slider_temperature);
         tvContextWindowVal = findViewById(R.id.tv_context_window_val);
         sliderContextWindow = findViewById(R.id.slider_context_window);
+        tvThinkingModeVal = findViewById(R.id.tv_thinking_mode_val);
+        View layoutThinkingMode = findViewById(R.id.layout_thinking_mode);
+        if (layoutThinkingMode != null) {
+            layoutThinkingMode.setOnClickListener(v -> showThinkingModeDialog());
+        }
 
         // Set up model selection RecyclerView
         RecyclerView recyclerModels = findViewById(R.id.recycler_settings_models);
@@ -95,14 +102,22 @@ public class SettingsActivity extends AppCompatActivity {
         tvDownloadStatus = findViewById(R.id.tv_download_status);
         pbDownloadProgress = findViewById(R.id.pb_download_progress);
         btnActionDownload = findViewById(R.id.btn_action_download);
+        btnCancelDownload = findViewById(R.id.btn_cancel_download);
 
         btnActionDownload.setOnClickListener(v -> {
-            if (currentDownloadId == -1) {
+            if (!downloadCoordinator.isAnyDownloadActive()) {
                 startModelDownload();
             } else {
-                // Toast.makeText(this, "Download already in progress", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, "Download already in progress", Toast.LENGTH_SHORT).show();
             }
         });
+
+        if (btnCancelDownload != null) {
+            btnCancelDownload.setOnClickListener(v -> {
+                downloadCoordinator.cancelActiveDownload();
+                Toast.makeText(this, "Download cancelled", Toast.LENGTH_SHORT).show();
+            });
+        }
 
         sliderMaxTokens.addOnChangeListener((slider, value, fromUser) -> {
             int val = Math.round(value);
@@ -123,6 +138,18 @@ public class SettingsActivity extends AppCompatActivity {
                 }
                 preferenceManager.setContextWindow(val);
             });
+        }
+
+        com.google.android.material.materialswitch.MaterialSwitch switchWifiOnly = findViewById(R.id.switch_wifi_only);
+        View layoutWifiOnly = findViewById(R.id.layout_wifi_only);
+        if (switchWifiOnly != null) {
+            switchWifiOnly.setChecked(preferenceManager.isDownloadWifiOnly());
+            switchWifiOnly.setOnCheckedChangeListener((btn, isChecked) -> {
+                preferenceManager.setDownloadWifiOnly(isChecked);
+            });
+            if (layoutWifiOnly != null) {
+                layoutWifiOnly.setOnClickListener(v -> switchWifiOnly.toggle());
+            }
         }
 
         com.google.android.material.materialswitch.MaterialSwitch switchHaptic = findViewById(R.id.switch_haptic);
@@ -157,15 +184,21 @@ public class SettingsActivity extends AppCompatActivity {
         }
         toolbar.setNavigationOnClickListener(v -> finish());
 
-        // Check if there is an active download on launch
-        currentDownloadId = preferenceManager.getActiveDownloadId();
-        if (currentDownloadId != -1) {
-            checkActiveDownloadStatus();
-        }
+        downloadCoordinator.addListener(downloadListener);
+        downloadCoordinator.syncState();
 
         updateUI();
 
         findViewById(R.id.btn_edit_persona).setOnClickListener(v -> showPersonaEditDialog());
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (downloadCoordinator != null) {
+            downloadCoordinator.syncState();
+        }
+        updateDownloadCardUI();
     }
 
     private void updateUI() {
@@ -192,13 +225,20 @@ public class SettingsActivity extends AppCompatActivity {
             sliderContextWindow.setValue((float) contextWindow);
         }
 
+        if (tvThinkingModeVal != null) {
+            tvThinkingModeVal.setText(preferenceManager.getThinkingModeLabel(preferenceManager.getThinkingMode()));
+        }
+
         updateModelSelectionUI();
         updateDownloadCardUI();
     }
 
     private void selectModel(String modelKey) {
-        long activeId = preferenceManager.getActiveDownloadId();
-        if (activeId != -1) {
+        if (aiManager != null && aiManager.isGenerating()) {
+            Toast.makeText(this, "Stop generation before changing models.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (downloadCoordinator.isAnyDownloadActive()) {
             Toast.makeText(this, "Cannot change model while download is in progress.", Toast.LENGTH_SHORT).show();
             return;
         }
@@ -209,8 +249,11 @@ public class SettingsActivity extends AppCompatActivity {
     }
 
     private void confirmDeleteModel(ModelItem item) {
-        long activeId = preferenceManager.getActiveDownloadId();
-        if (activeId != -1) {
+        if (aiManager != null && aiManager.isGenerating()) {
+            Toast.makeText(this, "Stop generation before deleting models.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (downloadCoordinator.isAnyDownloadActive()) {
             Toast.makeText(this, "Cannot delete while a download is in progress.", Toast.LENGTH_SHORT).show();
             return;
         }
@@ -219,15 +262,22 @@ public class SettingsActivity extends AppCompatActivity {
                 .setTitle("Delete " + item.getName())
                 .setMessage("Are you sure you want to delete this AI model (" + item.getSize() + ") from device storage? You can download it again anytime.")
                 .setPositiveButton(R.string.delete, (dialog, which) -> {
+                    // Unload from native RAM first if this model is currently loaded
+                    if (aiManager != null) {
+                        File modelFile = modelManager.getModelFile(item.getKey());
+                        if (modelFile != null) {
+                            aiManager.unloadIfMatches(modelFile.getName());
+                        }
+                    }
                     boolean deleted = modelManager.deleteModel(item.getKey());
                     if (deleted) {
-                        // Toast.makeText(this, item.getName() + " deleted from storage.", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(this, item.getName() + " deleted from storage.", Toast.LENGTH_SHORT).show();
                         if (modelAdapter != null) {
                             modelAdapter.notifyDataSetChanged();
                         }
                         updateDownloadCardUI();
                     } else {
-                        // Toast.makeText(this, "Failed to delete model file.", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(this, "Failed to delete model file.", Toast.LENGTH_SHORT).show();
                     }
                 })
                 .setNegativeButton(android.R.string.cancel, null)
@@ -241,11 +291,24 @@ public class SettingsActivity extends AppCompatActivity {
     }
 
     private void updateDownloadCardUI() {
+        if (downloadCoordinator.isAnyDownloadActive()) {
+            onDownloadStateChanged(downloadCoordinator.getState());
+            return;
+        }
+
+        if (btnCancelDownload != null) {
+            btnCancelDownload.setVisibility(View.GONE);
+        }
+
         String currentModel = preferenceManager.getSelectedModel();
-        boolean downloaded = modelManager.isModelDownloaded();
+        boolean downloaded = modelManager.isModelDownloadedFast(currentModel);
 
         if (downloaded) {
-            if (modelManager.isMmprojMissing(currentModel)) {
+            if (!modelManager.isMmprojDownloadedFast(currentModel)) {
+                if (modelManager.isMmprojFilePresentWithCorrectSize(currentModel) && !modelManager.isMmprojVerified(currentModel)) {
+                    downloadCoordinator.verifyExistingAsset(currentModel, ModelDownloadCoordinator.ASSET_MMPROJ);
+                    return;
+                }
                 cardDownloadManager.setVisibility(View.VISIBLE);
                 pbDownloadProgress.setVisibility(View.GONE);
                 btnActionDownload.setEnabled(true);
@@ -255,6 +318,8 @@ public class SettingsActivity extends AppCompatActivity {
             } else {
                 cardDownloadManager.setVisibility(View.GONE);
             }
+        } else if (modelManager.isModelFilePresentWithCorrectSize(currentModel) && !modelManager.isModelVerified(currentModel)) {
+            downloadCoordinator.verifyExistingAsset(currentModel, ModelDownloadCoordinator.ASSET_MODEL);
         } else {
             cardDownloadManager.setVisibility(View.VISIBLE);
             pbDownloadProgress.setVisibility(View.GONE);
@@ -262,9 +327,9 @@ public class SettingsActivity extends AppCompatActivity {
             btnActionDownload.setText("Download");
 
             String sizeStr = modelManager.getModelSize(currentModel);
-            
-            if (modelManager.isModelFileCorrupted()) {
-                tvDownloadTitle.setText("Corrupted Model Detected");
+            File modelFile = modelManager.getModelFile(currentModel);
+            if (modelFile != null && modelFile.exists() && !modelManager.isModelFilePresentWithCorrectSize(currentModel)) {
+                tvDownloadTitle.setText("Incomplete Model Detected");
                 tvDownloadStatus.setText("The existing file is incomplete or corrupted. Tap below to delete and download a clean copy (" + sizeStr + ").");
                 btnActionDownload.setText("Clean & Download");
             } else {
@@ -272,206 +337,123 @@ public class SettingsActivity extends AppCompatActivity {
                 tvDownloadStatus.setText("Download the core AI engine (" + sizeStr + ") to use this model offline.");
             }
         }
-        
-        if (currentDownloadId != -1) {
-            cardDownloadManager.setVisibility(View.VISIBLE);
-            btnActionDownload.setEnabled(false);
-            btnActionDownload.setText("Downloading...");
-            pbDownloadProgress.setVisibility(View.VISIBLE);
-        }
     }
 
-    private void checkActiveDownloadStatus() {
-        DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
-        DownloadManager.Query query = new DownloadManager.Query().setFilterById(currentDownloadId);
-        try (Cursor cursor = dm.query(query)) {
-            if (cursor != null && cursor.moveToFirst()) {
-                int statusCol = cursor.getColumnIndex(DownloadManager.COLUMN_STATUS);
-                if (statusCol != -1) {
-                    int status = cursor.getInt(statusCol);
-                    if (status == DownloadManager.STATUS_RUNNING || status == DownloadManager.STATUS_PAUSED || status == DownloadManager.STATUS_PENDING) {
-                        startProgressPolling();
-                        ContextCompat.registerReceiver(this, onDownloadComplete,
-                                new IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
-                                ContextCompat.RECEIVER_EXPORTED);
-                        return;
-                    }
+    private void onDownloadStateChanged(ModelDownloadCoordinator.DownloadState state) {
+        if (isFinishing() || isDestroyed()) return;
+        ModelDownloadCoordinator.Status previous = lastHandledDownloadStatus;
+        lastHandledDownloadStatus = state.status;
+
+        switch (state.status) {
+            case DOWNLOADING:
+            case PAUSED:
+                cardDownloadManager.setVisibility(View.VISIBLE);
+                pbDownloadProgress.setVisibility(View.VISIBLE);
+                pbDownloadProgress.setIndeterminate(state.indeterminate);
+                if (!state.indeterminate) {
+                    pbDownloadProgress.setMax(100);
+                    pbDownloadProgress.setProgress(state.progressPercent);
                 }
-            }
-        } catch (Exception e) {
-            e.printStackTrace();
+                btnActionDownload.setEnabled(false);
+                if (state.isMmproj()) {
+                    tvDownloadTitle.setText(state.status == ModelDownloadCoordinator.Status.PAUSED
+                            ? "Vision Download Paused"
+                            : "Downloading Vision Projector");
+                    btnActionDownload.setText(state.status == ModelDownloadCoordinator.Status.PAUSED ? "Paused" : "Downloading Vision...");
+                } else {
+                    tvDownloadTitle.setText(state.status == ModelDownloadCoordinator.Status.PAUSED
+                            ? "Model Download Paused"
+                            : "Downloading " + modelManager.getModelDisplayName(state.modelKey));
+                    btnActionDownload.setText(state.status == ModelDownloadCoordinator.Status.PAUSED ? "Paused" : "Downloading...");
+                }
+                if (btnCancelDownload != null) {
+                    btnCancelDownload.setVisibility(View.VISIBLE);
+                }
+                tvDownloadStatus.setText(state.message);
+                break;
+
+            case VERIFYING:
+                cardDownloadManager.setVisibility(View.VISIBLE);
+                pbDownloadProgress.setVisibility(View.VISIBLE);
+                pbDownloadProgress.setIndeterminate(true);
+                btnActionDownload.setEnabled(false);
+                btnActionDownload.setText("Verifying...");
+                if (btnCancelDownload != null) {
+                    btnCancelDownload.setVisibility(View.GONE);
+                }
+                tvDownloadTitle.setText("Verifying Integrity");
+                tvDownloadStatus.setText(state.message);
+                break;
+
+            case SUCCEEDED:
+                if (modelAdapter != null) {
+                    modelAdapter.notifyDataSetChanged();
+                }
+                if (previous != ModelDownloadCoordinator.Status.SUCCEEDED && state.message != null && !state.message.isEmpty()) {
+                    Toast.makeText(this, state.message, Toast.LENGTH_SHORT).show();
+                }
+                updateDownloadCardUI();
+                break;
+
+            case FAILED:
+                if (previous != ModelDownloadCoordinator.Status.FAILED && state.message != null && !state.message.isEmpty()) {
+                    Toast.makeText(this, state.message, Toast.LENGTH_LONG).show();
+                }
+                updateDownloadCardUI();
+                if (state.message != null && !state.message.isEmpty()) {
+                    tvDownloadStatus.setText(state.message);
+                }
+                break;
+
+            case CANCELLED:
+            case IDLE:
+            default:
+                updateDownloadCardUI();
+                break;
         }
-        currentDownloadId = -1;
-        preferenceManager.setActiveDownloadId(-1);
     }
 
     private void startModelDownload() {
-        modelManager.cleanupCorruptedModel();
-
-        btnActionDownload.setEnabled(false);
-        pbDownloadProgress.setVisibility(View.VISIBLE);
-        pbDownloadProgress.setIndeterminate(true);
-        tvDownloadTitle.setText("Starting download...");
-        tvDownloadStatus.setText("Requesting download slot...");
-
-        currentDownloadId = modelManager.downloadModel();
-
-        if (currentDownloadId != -1) {
-            Log.d(TAG_DOWNLOAD, "Download started with ID: " + currentDownloadId);
-            preferenceManager.setActiveDownloadId(currentDownloadId);
-            // Toast.makeText(this, "Download started", Toast.LENGTH_SHORT).show();
-            
-            ContextCompat.registerReceiver(this, onDownloadComplete,
-                    new IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
-                    ContextCompat.RECEIVER_EXPORTED);
-            
-            startProgressPolling();
-            updateDownloadCardUI();
-        } else {
-            Log.e(TAG_DOWNLOAD, "DownloadManager failed to enqueue");
-            // Toast.makeText(this, "Failed to start download", Toast.LENGTH_SHORT).show();
-            updateDownloadCardUI();
+        String currentModel = preferenceManager.getSelectedModel();
+        if (!downloadCoordinator.startModelDownload(currentModel)) {
+            ModelDownloadCoordinator.DownloadState state = downloadCoordinator.getState();
+            if (state.status == ModelDownloadCoordinator.Status.FAILED) {
+                tvDownloadStatus.setText(state.message);
+            }
         }
     }
 
-    private void startProgressPolling() {
-        if (progressPoller != null) return;
-        progressPoller = new Runnable() {
-            @Override
-            public void run() {
-                if (currentDownloadId == -1) return;
-
-                DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
-                DownloadManager.Query query = new DownloadManager.Query().setFilterById(currentDownloadId);
-                try (Cursor cursor = dm.query(query)) {
-                    if (cursor != null && cursor.moveToFirst()) {
-                        int bytesDownloadedCol = cursor.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR);
-                        int bytesTotalCol = cursor.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES);
-                        int statusCol = cursor.getColumnIndex(DownloadManager.COLUMN_STATUS);
-
-                        if (bytesDownloadedCol != -1 && bytesTotalCol != -1 && statusCol != -1) {
-                            long downloaded = cursor.getLong(bytesDownloadedCol);
-                            long total = cursor.getLong(bytesTotalCol);
-                            int status = cursor.getInt(statusCol);
-
-                            if (status == DownloadManager.STATUS_FAILED) {
-                                int reasonCol = cursor.getColumnIndex(DownloadManager.COLUMN_REASON);
-                                int reason = -1;
-                                if (reasonCol != -1) {
-                                    reason = cursor.getInt(reasonCol);
-                                }
-                                stopProgressPolling();
-                                currentDownloadId = -1;
-                                preferenceManager.setActiveDownloadId(-1);
-                                // Toast.makeText(SettingsActivity.this, "Download failed (reason: " + reason + ")", Toast.LENGTH_SHORT).show();
-                                modelManager.cleanupCorruptedModel();
-                                updateDownloadCardUI();
-                                return;
-                            }
-
-                            if (total > 0) {
-                                int percent = (int) ((downloaded * 100L) / total);
-                                pbDownloadProgress.setIndeterminate(false);
-                                pbDownloadProgress.setMax(100);
-                                pbDownloadProgress.setProgress(percent);
-
-                                long downloadedMB = downloaded / (1024 * 1024);
-                                long totalMB = total / (1024 * 1024);
-                                tvDownloadStatus.setText("Downloading... " + downloadedMB + " MB / " + totalMB + " MB (" + percent + "%)");
-                            } else {
-                                pbDownloadProgress.setIndeterminate(true);
-                                tvDownloadStatus.setText("Downloading model... Please wait.");
-                            }
-                        }
-                    }
-                } catch (Exception e) {
-                    e.printStackTrace();
-                }
-
-                progressHandler.postDelayed(this, PROGRESS_POLL_INTERVAL_MS);
-            }
+    private void showThinkingModeDialog() {
+        final String[] keys = {
+            PreferenceManager.THINKING_OFF,
+            PreferenceManager.THINKING_AUTO,
+            PreferenceManager.THINKING_ON
         };
-        progressHandler.post(progressPoller);
-    }
-
-    private void stopProgressPolling() {
-        if (progressPoller != null) {
-            progressHandler.removeCallbacks(progressPoller);
-            progressPoller = null;
-        }
-    }
-
-    private void verifyModelInBackground() {
-        cardDownloadManager.setVisibility(View.VISIBLE);
-        btnActionDownload.setEnabled(false);
-        pbDownloadProgress.setVisibility(View.VISIBLE);
-        pbDownloadProgress.setIndeterminate(true);
-        tvDownloadTitle.setText("Verifying Integrity");
-        tvDownloadStatus.setText("Verifying AI Model integrity...");
-
-        new Thread(() -> {
-            boolean success = modelManager.verifyModelHash();
-            runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
-                if (success) {
-                    // Toast.makeText(this, "AI model ready!", Toast.LENGTH_SHORT).show();
-                    updateDownloadCardUI();
-                } else {
-                    // Toast.makeText(this, "Verification failed! Corrupted model.", Toast.LENGTH_LONG).show();
-                    modelManager.cleanupCorruptedModel();
-                    updateDownloadCardUI();
-                }
-            });
-        }).start();
-    }
-
-    private final BroadcastReceiver onDownloadComplete = new BroadcastReceiver() {
-        @Override
-        public void onReceive(Context context, Intent intent) {
-            long id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1);
-            if (id != currentDownloadId) return;
-
-            stopProgressPolling();
-
-            DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
-            DownloadManager.Query query = new DownloadManager.Query().setFilterById(id);
-            boolean success = false;
-            int reason = -1;
-
-            try (Cursor cursor = dm.query(query)) {
-                if (cursor != null && cursor.moveToFirst()) {
-                    int statusCol = cursor.getColumnIndex(DownloadManager.COLUMN_STATUS);
-                    int reasonCol = cursor.getColumnIndex(DownloadManager.COLUMN_REASON);
-                    if (statusCol != -1) {
-                        int status = cursor.getInt(statusCol);
-                        success = (status == DownloadManager.STATUS_SUCCESSFUL);
-                    }
-                    if (reasonCol != -1) {
-                        reason = cursor.getInt(reasonCol);
-                    }
-                }
-            }
-
-            currentDownloadId = -1;
-            preferenceManager.setActiveDownloadId(-1);
-
-            try {
-                unregisterReceiver(this);
-            } catch (Exception e) {
-                // Ignore
-            }
-
-            if (success) {
-                Log.d(TAG_DOWNLOAD, "Download succeeded, verifying model hash...");
-                // Toast.makeText(context, "Model downloaded!", Toast.LENGTH_SHORT).show();
-                verifyModelInBackground();
-            } else {
-                Log.e(TAG_DOWNLOAD, "Download failed or was cancelled, reason: " + reason);
-                // Toast.makeText(context, "Download failed (reason: " + reason + "). Please try again.", Toast.LENGTH_SHORT).show();
-                updateDownloadCardUI();
+        final String[] labels = {
+            "Off (Fastest) — Skip reasoning tokens",
+            "Auto (Smart) — Think only on hard prompts",
+            "Always On — Deep reasoning every reply"
+        };
+        String current = preferenceManager.getThinkingMode();
+        int checked = 0;
+        for (int i = 0; i < keys.length; i++) {
+            if (keys[i].equals(current)) {
+                checked = i;
+                break;
             }
         }
-    };
+        new androidx.appcompat.app.AlertDialog.Builder(this)
+                .setTitle("Thinking Mode")
+                .setSingleChoiceItems(labels, checked, (dialog, which) -> {
+                    preferenceManager.setThinkingMode(keys[which]);
+                    if (tvThinkingModeVal != null) {
+                        tvThinkingModeVal.setText(preferenceManager.getThinkingModeLabel(keys[which]));
+                    }
+                    dialog.dismiss();
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
 
     private void showPersonaEditDialog() {
         BottomSheetDialog dialog = new BottomSheetDialog(this, R.style.CustomBottomSheetDialogTheme);
@@ -555,11 +537,8 @@ public class SettingsActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
-        stopProgressPolling();
-        try {
-            unregisterReceiver(onDownloadComplete);
-        } catch (Exception e) {
-            // Ignore
+        if (downloadCoordinator != null) {
+            downloadCoordinator.removeListener(downloadListener);
         }
     }
 }

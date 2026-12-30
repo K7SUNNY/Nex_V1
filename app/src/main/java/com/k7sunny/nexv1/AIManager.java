@@ -32,7 +32,10 @@ public class AIManager {
     private volatile int maxTokens = 2048;
     private volatile float temperature = 0.7f;
     private volatile int contextWindowSize = 12;
-    private volatile boolean isCancelled = false;
+    private volatile String thinkingMode = PreferenceManager.THINKING_OFF;
+    private volatile boolean isGeneratingNow = false;
+    private final java.util.concurrent.atomic.AtomicLong activeGenerationId = new java.util.concurrent.atomic.AtomicLong(0);
+    private volatile long cancelledUpToId = 0;
 
     // JNI bridge methods
 
@@ -40,8 +43,8 @@ public class AIManager {
     public native boolean initNative();
     public native long loadModelNative(String modelPath);
     public native long loadVisionModelNative(String modelPath, String mmprojPath);
-    public native String runInferenceNative(String systemPrompt, String[] roles, String[] contents, int maxTokens, float temperature, ResponseCallback callback);
-    public native String runVisionInferenceNative(String systemPrompt, String[] roles, String[] contents, String imagePath, int maxTokens, float temperature, ResponseCallback callback);
+    public native String runInferenceNative(String systemPrompt, String[] roles, String[] contents, int maxTokens, float temperature, boolean enableThinking, boolean preserveCache, ResponseCallback callback);
+    public native String runVisionInferenceNative(String systemPrompt, String[] roles, String[] contents, String imagePath, int maxTokens, float temperature, boolean enableThinking, ResponseCallback callback);
     public native void cancelInferenceNative();
     public native void freeNative();
 
@@ -49,6 +52,7 @@ public class AIManager {
         void onResponse(String response);
         default void onToken(String token) {}
         default void onContextDropped() {}
+        default void onCancelled(String partialResponse) { onResponse(partialResponse); }
     }
 
     public interface TitleCallback {
@@ -162,12 +166,21 @@ public class AIManager {
     }
 
     public void generateResponse(String prompt, String imagePath, ResponseCallback callback) {
+        final long myGenId = activeGenerationId.incrementAndGet();
+        final String modeSnapshot = this.thinkingMode;
         executorService.execute(() -> {
-            isCancelled = false;
+            // If cancelInference() was called while this task was still queued, bail out immediately
+            if (myGenId <= cancelledUpToId) {
+                Log.d(TAG_CHAT, "Skipping queued generation #" + myGenId + " (cancelled before start)");
+                mainHandler.post(() -> callback.onCancelled(""));
+                return;
+            }
             String response;
+            StringBuilder streamed = new StringBuilder();
 
             if (isModelLoaded) {
                 String cleanPrompt = prompt != null ? prompt.replaceAll("[\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F]", "").trim() : "";
+                boolean enableThinking = shouldEnableThinking(cleanPrompt, modeSnapshot);
 
                 // 1. Add User message to history
                 // 2. Build message arrays for native template formatting
@@ -196,7 +209,8 @@ public class AIManager {
                             contents.add(content != null ? content : "");
                         } else if (m.getType() == Message.TYPE_AI) {
                             roles.add("assistant");
-                            contents.add(m.getText() != null ? m.getText() : "");
+                            // Strip <think>...</think> blocks from historical assistant turns so reasoning never bloats KV cache
+                            contents.add(stripThinkingBlocks(m.getText()));
                         }
                     }
                 }
@@ -217,9 +231,10 @@ public class AIManager {
                     }
                 }
 
-                Log.d(TAG_CHAT, "Sending " + roles.size() + " messages to native (image=" + imagePath + ", isVision=" + isVisionModel + ") | system: " + systemWithMemories);
+                Log.d(TAG_CHAT, "Sending " + roles.size() + " messages to native (gen=#" + myGenId + ", thinking=" + enableThinking + ", mode=" + modeSnapshot + ", image=" + imagePath + ", isVision=" + isVisionModel + ")");
 
-                // Let native C++ apply the model's chat template and run inference
+                // Let native C++ apply the model's Jinja chat template and run inference
+                isGeneratingNow = true;
                 try {
                     ResponseCallback nativeTokenCallback = new ResponseCallback() {
                         @Override
@@ -227,7 +242,12 @@ public class AIManager {
 
                         @Override
                         public void onToken(String token) {
-                            mainHandler.post(() -> callback.onToken(token));
+                            if (myGenId <= cancelledUpToId) return;
+                            streamed.append(token);
+                            mainHandler.post(() -> {
+                                if (myGenId <= cancelledUpToId) return;
+                                callback.onToken(token);
+                            });
                         }
                     };
 
@@ -239,6 +259,7 @@ public class AIManager {
                             imagePath,
                             maxTokens,
                             temperature,
+                            enableThinking,
                             nativeTokenCallback
                         );
                     } else {
@@ -248,29 +269,48 @@ public class AIManager {
                             contents.toArray(new String[0]),
                             maxTokens,
                             temperature,
+                            enableThinking,
+                            false,
                             nativeTokenCallback
                         );
                     }
                 } catch (RuntimeException e) {
                     Log.e(TAG_CHAT, "Native inference threw exception", e);
                     response = "Error: Native inference failed.";
+                } finally {
+                    isGeneratingNow = false;
                 }
 
-                if (isCancelled || response == null || response.trim().isEmpty() || response.startsWith("Error:")) {
+                boolean wasCancelled = (myGenId <= cancelledUpToId);
+                if (wasCancelled) {
                     // Rollback trailing user turn to prevent consecutive [User, User] prompt structure
                     synchronized (chatHistory) {
                         if (!chatHistory.isEmpty() && chatHistory.get(chatHistory.size() - 1).getType() == Message.TYPE_USER) {
                             chatHistory.remove(chatHistory.size() - 1);
-                            Log.d(TAG_CHAT, "Rolled back un-answered user message from chatHistory (cancelled=" + isCancelled + ")");
+                            Log.d(TAG_CHAT, "Rolled back cancelled user message from chatHistory (gen=#" + myGenId + ")");
+                        }
+                    }
+                    String partial = streamed.toString();
+                    mainHandler.post(() -> callback.onCancelled(partial));
+                    return;
+                }
+
+                if (response == null || response.trim().isEmpty() || response.startsWith("Error:")) {
+                    // Rollback trailing user turn to prevent consecutive [User, User] prompt structure
+                    synchronized (chatHistory) {
+                        if (!chatHistory.isEmpty() && chatHistory.get(chatHistory.size() - 1).getType() == Message.TYPE_USER) {
+                            chatHistory.remove(chatHistory.size() - 1);
+                            Log.d(TAG_CHAT, "Rolled back un-answered user message from chatHistory");
                         }
                     }
                     if (response == null || response.trim().isEmpty()) {
-                        response = isCancelled ? "Generation stopped." : "No response generated.";
+                        response = "No response generated.";
                     }
                 } else {
-                    // 3. Add AI response to history
+                    // 3. Add AI response (stripped of <think> scratchpad) to history
+                    String cleanHistoryResponse = stripThinkingBlocks(response);
                     synchronized (chatHistory) {
-                        chatHistory.add(new Message(response.trim(), Message.TYPE_AI));
+                        chatHistory.add(new Message(cleanHistoryResponse.isEmpty() ? response.trim() : cleanHistoryResponse, Message.TYPE_AI));
                     }
                 }
 
@@ -296,6 +336,63 @@ public class AIManager {
         });
     }
 
+    public static boolean shouldEnableThinking(String prompt, String mode) {
+        if (PreferenceManager.THINKING_ON.equals(mode)) return true;
+        if (!PreferenceManager.THINKING_AUTO.equals(mode)) return false;
+
+        if (prompt == null) return false;
+        String trimmed = prompt.trim();
+        if (trimmed.isEmpty()) return false;
+
+        String lower = trimmed.toLowerCase(java.util.Locale.US);
+        String alphaOnly = lower.replaceAll("[^a-z]", "");
+        // Always skip thinking for greetings & simple acknowledgements
+        switch (alphaOnly) {
+            case "hi":
+            case "hey":
+            case "hello":
+            case "yo":
+            case "sup":
+            case "heynex":
+            case "hinex":
+            case "hellonex":
+            case "goodmorning":
+            case "goodafternoon":
+            case "goodevening":
+            case "goodnight":
+            case "thanks":
+            case "thankyou":
+            case "ok":
+            case "okay":
+            case "bye":
+            case "goodbye":
+            case "cool":
+            case "nice":
+            case "great":
+            case "yes":
+            case "no":
+            case "howareyou":
+                return false;
+        }
+
+        // Enable thinking only for prompts that look like multi-step reasoning, math, or complex coding/debugging
+        String[] reasoningSignals = {
+            "prove ", "derive ", "calculate", "solve ", "equation", "integral", "derivative",
+            "algorithm", "complexity", "big o", "debug", "stack trace", "exception", "deadlock",
+            "race condition", "refactor", "architecture", "step by step", "step-by-step",
+            "compare and contrast", "trade-off", "tradeoff", "analyze ", "analyse ",
+            "why does", "explain in detail", "puzzle", "riddle", "logic"
+        };
+        for (String signal : reasoningSignals) {
+            if (lower.contains(signal)) return true;
+        }
+        // Longer technical/code prompts with brackets/operators
+        if (trimmed.length() >= 180 && (trimmed.contains("```") || trimmed.contains("{") || trimmed.contains("="))) {
+            return true;
+        }
+        return false;
+    }
+
     public void runShortInference(
         String systemPrompt,
         String[] roles,
@@ -319,6 +416,8 @@ public class AIManager {
                     contents,
                     maxTokens,
                     temperature,
+                    false, // Never think on short classification/title/memory tasks
+                    true,  // Snapshot & restore chat KV cache so next turn stays fast
                     new ResponseCallback() {
                         @Override
                         public void onResponse(String r) {}
@@ -329,10 +428,7 @@ public class AIManager {
             } catch (RuntimeException e) {
                 Log.e(TAG_CHAT, "Native short inference threw exception", e);
             }
-            final String finalResponse = (response != null) ?
-                    response.replaceAll("<think>[\\s\\S]*?</think>", "")
-                            .replaceAll("<think>[\\s\\S]*", "")
-                            .trim() : null;
+            final String finalResponse = (response != null) ? stripThinkingBlocks(response) : null;
             mainHandler.post(() -> callback.onResponse(finalResponse));
         });
     }
@@ -368,8 +464,8 @@ public class AIManager {
             for (int i = start; i < size; i++) {
                 Message msg = chatHistory.get(i);
                 String speaker = (msg.getType() == Message.TYPE_USER) ? "User" : "Assistant";
-                String text = msg.getText();
-                if (text == null || text.trim().isEmpty()) continue;
+                String text = stripThinkingBlocks(msg.getText());
+                if (text.isEmpty()) continue;
                 // If message starts with attached document blocks, strip or truncate for memory extraction
                 if (text.startsWith("[Document:")) {
                     int docEnd = text.indexOf("```\n\n");
@@ -393,7 +489,6 @@ public class AIManager {
         String memorySystemPrompt = "Extract personal facts from conversations.";
 
         String instruction =
-            "/no_think\n\n" +
             "Here is the recent chat conversation:\n\n" +
             transcript + "\n\n" +
             "Task: Extract any personal facts, plans, preferences, family/life events, work, or details shared by the HUMAN USER (labeled as \"User\").\n" +
@@ -550,6 +645,14 @@ public class AIManager {
         this.temperature = temperature;
     }
 
+    public void setThinkingMode(String mode) {
+        this.thinkingMode = (mode != null) ? mode : PreferenceManager.THINKING_OFF;
+    }
+
+    public String getThinkingMode() {
+        return thinkingMode;
+    }
+
     public void clearHistory() {
         executorService.execute(() -> {
             synchronized (chatHistory) {
@@ -560,7 +663,7 @@ public class AIManager {
     }
 
     public void cancelInference() {
-        isCancelled = true;
+        cancelledUpToId = activeGenerationId.get();
         try {
             cancelInferenceNative();
         } catch (RuntimeException e) {
@@ -594,11 +697,75 @@ public class AIManager {
         }
     }
 
+    public void unloadIfMatches(String modelFileName) {
+        if (modelFileName == null || modelFileName.isEmpty()) return;
+        cancelInference();
+        executorService.execute(() -> {
+            if (isModelLoaded && currentLoadedModelPath != null && currentLoadedModelPath.endsWith(modelFileName)) {
+                Log.d(TAG_MODEL, "Unloading deleted active model: " + currentLoadedModelPath);
+                try {
+                    freeNative();
+                } catch (RuntimeException e) {
+                    Log.e(TAG_MODEL, "freeNative threw exception during unload", e);
+                }
+                isModelLoaded = false;
+                isVisionModel = false;
+                currentLoadedModelPath = null;
+                currentLoadedMmprojPath = null;
+            }
+        });
+    }
+
+    public void unloadAll() {
+        cancelInference();
+        executorService.execute(() -> {
+            if (isModelLoaded) {
+                try {
+                    freeNative();
+                } catch (RuntimeException e) {
+                    Log.e(TAG_MODEL, "freeNative threw exception during unloadAll", e);
+                }
+                isModelLoaded = false;
+                isVisionModel = false;
+                currentLoadedModelPath = null;
+                currentLoadedMmprojPath = null;
+            }
+        });
+    }
+
     public boolean isModelLoaded() {
         return isModelLoaded;
     }
 
     public boolean isVisionModel() {
         return isVisionModel;
+    }
+
+    /**
+     * Strips <think>...</think> blocks, unclosed <think>... tails, and orphan ...</think> prefixes
+     * so reasoning scratchpads never pollute titles, memory extraction, or multi-turn prompts.
+     */
+    public static String stripThinkingBlocks(String text) {
+        if (text == null || text.isEmpty()) return "";
+        String clean = text;
+        if (clean.contains("<think>")) {
+            clean = clean.replaceAll("<think>[\\s\\S]*?</think>", "");
+            int unclosed = clean.indexOf("<think>");
+            if (unclosed != -1) {
+                clean = clean.substring(0, unclosed);
+            }
+        } else if (clean.contains("</think>")) {
+            int orphanEnd = clean.indexOf("</think>");
+            clean = clean.substring(orphanEnd + 8);
+        }
+        return clean.trim();
+    }
+
+    public boolean isGenerating() {
+        return isGeneratingNow;
+    }
+
+    public String getCurrentLoadedModelPath() {
+        return currentLoadedModelPath;
     }
 }

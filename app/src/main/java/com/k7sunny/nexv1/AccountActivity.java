@@ -40,7 +40,7 @@ public class AccountActivity extends AppCompatActivity {
         TextView tvTotalConversations = findViewById(R.id.tv_total_conversations_val);
         TextView tvTokensGenerated = findViewById(R.id.tv_tokens_generated_val);
 
-        new Thread(() -> {
+        Runnable loadTask = () -> {
             HistoryManager hm = new HistoryManager(this);
             int sessionCount = hm.getSessionCount();
             int charCount = hm.getTotalAiCharacters();
@@ -64,6 +64,12 @@ public class AccountActivity extends AppCompatActivity {
                     tvTokensGenerated.setText(tokensStr);
                 }
             });
-        }).start();
+        };
+
+        if (getApplication() instanceof NexApplication) {
+            ((NexApplication) getApplication()).getDbExecutor().execute(loadTask);
+        } else {
+            new Thread(loadTask, "nex-account-stats").start();
+        }
     }
 }

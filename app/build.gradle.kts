@@ -129,8 +129,14 @@ android {
 
         externalNativeBuild {
             cmake {
-                cppFlags("-O3", "-fno-finite-math-only")
-                arguments("-DGGML_OPENMP=ON", "-DGGML_LLAMAFILE=OFF", "-DCMAKE_BUILD_TYPE=Release")
+                cFlags("-O3", "-DNDEBUG")
+                cppFlags("-O3", "-DNDEBUG", "-fno-finite-math-only")
+                arguments(
+                    "-DGGML_OPENMP=ON",
+                    "-DGGML_LLAMAFILE=OFF",
+                    "-DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16",
+                    "-DCMAKE_BUILD_TYPE=Release"
+                )
                 abiFilters("arm64-v8a")
             }
         }

@@ -203,6 +203,70 @@ public class ModelManager {
         }
     }
 
+    public long getExpectedDownloadBytes(String modelKey, boolean isMmproj) {
+        if (isMmproj) {
+            if (MODEL_PRO.equals(modelKey)) return 668L * 1024L * 1024L;
+            if (MODEL_ULTRA.equals(modelKey)) return 672L * 1024L * 1024L;
+            if (MODEL_VISION.equals(modelKey)) return 1300L * 1024L * 1024L;
+            return 205L * 1024L * 1024L;
+        } else {
+            if (MODEL_PRO.equals(modelKey)) return 1400L * 1024L * 1024L;
+            if (MODEL_ULTRA.equals(modelKey)) return 3000L * 1024L * 1024L;
+            if (MODEL_VISION.equals(modelKey)) return 2700L * 1024L * 1024L;
+            return 580L * 1024L * 1024L;
+        }
+    }
+
+    /** Fast UI-thread-safe check (checks size + persisted verification flag without reading file headers). */
+    public boolean isModelDownloadedFast(String modelKey) {
+        return isModelFilePresentWithCorrectSize(modelKey) && isModelVerified(modelKey);
+    }
+
+    /** Fast UI-thread-safe check for vision projector (no disk header read). */
+    public boolean isMmprojDownloadedFast(String modelKey) {
+        return isMmprojFilePresentWithCorrectSize(modelKey) && isMmprojVerified(modelKey);
+    }
+
+    public void cleanupModelFileOnly(String modelKey) {
+        File file = getModelFile(modelKey);
+        if (file.exists()) {
+            String modelName = file.getName();
+            if (!isModelFilePresentWithCorrectSize(modelKey) || !isModelVerified(modelKey)) {
+                try {
+                    file.delete();
+                    android.util.Log.d("ModelManager", "Cleaned up broken model file: " + modelName);
+                } catch (Exception e) {
+                    e.printStackTrace();
+                }
+                context.getSharedPreferences("model_prefs", Context.MODE_PRIVATE)
+                        .edit()
+                        .remove("verified_" + modelName)
+                        .remove("verified_size_" + modelName)
+                        .apply();
+            }
+        }
+    }
+
+    public void cleanupMmprojFileOnly(String modelKey) {
+        File mmprojFile = getMmprojFile(modelKey);
+        if (mmprojFile != null && mmprojFile.exists()) {
+            String mmprojName = mmprojFile.getName();
+            if (!isMmprojFilePresentWithCorrectSize(modelKey) || !isMmprojVerified(modelKey)) {
+                try {
+                    mmprojFile.delete();
+                    android.util.Log.d("ModelManager", "Cleaned up broken mmproj file: " + mmprojName);
+                } catch (Exception e) {
+                    e.printStackTrace();
+                }
+                context.getSharedPreferences("model_prefs", Context.MODE_PRIVATE)
+                        .edit()
+                        .remove("verified_mmproj_" + mmprojName)
+                        .remove("verified_mmproj_size_" + mmprojName)
+                        .apply();
+            }
+        }
+    }
+
     // Keep the model in one stable app-specific directory.
     public File getModelDirectory() {
         File dir = new File(context.getExternalFilesDir(null), "models");
@@ -531,36 +595,49 @@ public class ModelManager {
         return verified && verifiedSize == file.length();
     }
 
-    public boolean verifyModelHash() {
-        String modelKey = getCurrentModelKey();
-        boolean modelOk = false;
+    public boolean verifyModelIntegrity(String modelKey) {
         File file = getModelFile(modelKey);
-        if (isModelFilePresentWithCorrectSize(modelKey) && isGgufHeaderValid(file)) {
-            String modelName = file.getName();
-            context.getSharedPreferences("model_prefs", Context.MODE_PRIVATE)
-                    .edit()
-                    .putBoolean("verified_" + modelName, true)
-                    .putLong("verified_size_" + modelName, file.length())
-                    .apply();
-            modelOk = true;
+        if (!isModelFilePresentWithCorrectSize(modelKey) || !isGgufHeaderValid(file)) {
+            return false;
         }
 
-        File mmprojFile = getMmprojFile(modelKey);
-        if (mmprojFile != null && isMmprojFilePresentWithCorrectSize(modelKey) && isGgufHeaderValid(mmprojFile)) {
-            String mmprojName = mmprojFile.getName();
-            context.getSharedPreferences("model_prefs", Context.MODE_PRIVATE)
-                    .edit()
-                    .putBoolean("verified_mmproj_" + mmprojName, true)
-                    .putLong("verified_mmproj_size_" + mmprojName, mmprojFile.length())
-                    .apply();
+        String expectedHash = getModelExpectedHash(modelKey);
+        if (expectedHash != null && !expectedHash.isEmpty()) {
+            // Only enforce SHA-256 on canonical filename (legacy fallbacks may differ)
+            if (file.getName().equals(getModelFileName(modelKey))) {
+                String actualHash = computeSha256(file);
+                if (actualHash == null || !actualHash.equalsIgnoreCase(expectedHash)) {
+                    android.util.Log.e("ModelManager", "SHA-256 mismatch for " + file.getName()
+                            + " (expected=" + expectedHash + ", actual=" + actualHash + ")");
+                    return false;
+                }
+            }
         }
-        return modelOk || isMmprojDownloaded(modelKey);
+
+        String modelName = file.getName();
+        context.getSharedPreferences("model_prefs", Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean("verified_" + modelName, true)
+                .putLong("verified_size_" + modelName, file.length())
+                .apply();
+        return true;
     }
 
-    public boolean verifyMmprojHash() {
-        String modelKey = getCurrentModelKey();
+    public boolean verifyMmprojIntegrity(String modelKey) {
         File file = getMmprojFile(modelKey);
-        if (file == null || !isMmprojFilePresentWithCorrectSize(modelKey) || !isGgufHeaderValid(file)) return false;
+        if (file == null || !isMmprojFilePresentWithCorrectSize(modelKey) || !isGgufHeaderValid(file)) {
+            return false;
+        }
+
+        String expectedHash = getMmprojExpectedHash(modelKey);
+        if (expectedHash != null && !expectedHash.isEmpty()) {
+            String actualHash = computeSha256(file);
+            if (actualHash == null || !actualHash.equalsIgnoreCase(expectedHash)) {
+                android.util.Log.e("ModelManager", "SHA-256 mismatch for " + file.getName()
+                        + " (expected=" + expectedHash + ", actual=" + actualHash + ")");
+                return false;
+            }
+        }
 
         String mmprojName = file.getName();
         context.getSharedPreferences("model_prefs", Context.MODE_PRIVATE)
@@ -569,6 +646,43 @@ public class ModelManager {
                 .putLong("verified_mmproj_size_" + mmprojName, file.length())
                 .apply();
         return true;
+    }
+
+    public static String computeSha256(File file) {
+        if (file == null || !file.exists()) return null;
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            try (InputStream fis = new FileInputStream(file)) {
+                byte[] buffer = new byte[1024 * 1024]; // 1 MB buffer for fast hashing
+                int read;
+                while ((read = fis.read(buffer)) != -1) {
+                    digest.update(buffer, 0, read);
+                }
+            }
+            byte[] hash = digest.digest();
+            StringBuilder hex = new StringBuilder(hash.length * 2);
+            for (byte b : hash) {
+                hex.append(String.format(java.util.Locale.US, "%02x", b));
+            }
+            return hex.toString();
+        } catch (Exception e) {
+            android.util.Log.e("ModelManager", "SHA-256 calculation failed", e);
+            return null;
+        }
+    }
+
+    public boolean verifyModelHash() {
+        String modelKey = getCurrentModelKey();
+        boolean modelOk = verifyModelIntegrity(modelKey);
+        File mmprojFile = getMmprojFile(modelKey);
+        if (mmprojFile != null && isMmprojFilePresentWithCorrectSize(modelKey) && !isMmprojVerified(modelKey)) {
+            verifyMmprojIntegrity(modelKey);
+        }
+        return modelOk || isMmprojDownloadedFast(modelKey);
+    }
+
+    public boolean verifyMmprojHash() {
+        return verifyMmprojIntegrity(getCurrentModelKey());
     }
 
     public static boolean isGgufHeaderValid(File file) {

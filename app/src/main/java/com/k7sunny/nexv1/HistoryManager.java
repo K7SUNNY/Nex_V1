@@ -18,7 +18,20 @@ public class HistoryManager {
         // Migrate legacy SharedPreferences data asynchronously if present
         android.content.SharedPreferences prefs = context.getSharedPreferences("chat_history", Context.MODE_PRIVATE);
         if (prefs.contains("sessions")) {
-            java.util.concurrent.Executors.newSingleThreadExecutor().execute(() -> migrateLegacyData(context.getApplicationContext()));
+            Context appCtx = context.getApplicationContext();
+            NexApplication app = NexApplication.getInstance();
+            if (app != null && app.getDbExecutor() != null) {
+                app.getDbExecutor().execute(() -> migrateLegacyData(appCtx));
+            } else {
+                java.util.concurrent.ExecutorService temp = java.util.concurrent.Executors.newSingleThreadExecutor();
+                temp.execute(() -> {
+                    try {
+                        migrateLegacyData(appCtx);
+                    } finally {
+                        temp.shutdown();
+                    }
+                });
+            }
         }
     }
 
@@ -80,21 +93,9 @@ public class HistoryManager {
                 msg.getType()
             );
             entity.memoryTag = msg.getMemoryTag();
-            if (msg.getType() == Message.TYPE_USER) {
-                if (msg.getDocumentName() != null && !msg.getDocumentName().isEmpty()) {
-                    entity.imageUri = "doc:" + msg.getDocumentName();
-                } else {
-                    entity.imageUri = msg.getImageUri();
-                }
-            } else if (msg.getType() == Message.TYPE_AI) {
-                if (msg.getModelName() != null && !msg.getModelName().isEmpty()) {
-                    entity.imageUri = "model:" + msg.getModelName();
-                } else {
-                    entity.imageUri = null;
-                }
-            } else {
-                entity.imageUri = msg.getImageUri();
-            }
+            entity.imageUri = msg.getImageUri();
+            entity.documentName = msg.getDocumentName();
+            entity.modelName = msg.getModelName();
             messageEntities.add(entity);
         }
 
@@ -105,9 +106,14 @@ public class HistoryManager {
         List<ChatMessageEntity> entities = chatHistoryDao.getMessages(sessionId);
         List<Message> list = new ArrayList<>();
         for (ChatMessageEntity entity : entities) {
-            Message msg = new Message(entity.text, entity.type, entity.imageUri);
+            Message msg = new Message(entity.text, entity.type, entity.imageUri, entity.documentName);
             msg.setMemoryTag(entity.memoryTag);
-            if (entity.type == Message.TYPE_AI && entity.imageUri != null && entity.imageUri.startsWith("model:")) {
+            msg.setModelName(entity.modelName);
+            // Legacy safety fallback if any row still carried overloaded prefixes
+            if (entity.type == Message.TYPE_USER && msg.getDocumentName() == null && entity.imageUri != null && entity.imageUri.startsWith("doc:")) {
+                msg.setDocumentName(entity.imageUri.substring(4));
+                msg.setImageUri(null);
+            } else if (entity.type == Message.TYPE_AI && msg.getModelName() == null && entity.imageUri != null && entity.imageUri.startsWith("model:")) {
                 msg.setModelName(entity.imageUri.substring(6));
                 msg.setImageUri(null);
             }

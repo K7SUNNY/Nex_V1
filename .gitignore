@@ -25,3 +25,6 @@ captures/
 
 .agents/
 .agents
+
+# Local persistent native dependency (cloned once outside .cxx)
+app/src/main/cpp/third_party/llama.cpp

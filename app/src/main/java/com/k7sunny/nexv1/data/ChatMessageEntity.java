@@ -40,6 +40,12 @@ public class ChatMessageEntity {
     @ColumnInfo(name = "image_uri")
     public String imageUri;
 
+    @ColumnInfo(name = "document_name")
+    public String documentName;
+
+    @ColumnInfo(name = "model_name")
+    public String modelName;
+
     public ChatMessageEntity(@NonNull String sessionId, int position, @NonNull String text, int type) {
         this.sessionId = sessionId;
         this.position = position;

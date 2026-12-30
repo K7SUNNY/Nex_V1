@@ -11,14 +11,16 @@ public class NexApplication extends Application {
     private static NexApplication instance;
     private AIManager aiManager;
     private ExecutorService dbExecutor;
+    private ModelDownloadCoordinator downloadCoordinator;
 
     @Override
     public void onCreate() {
         super.onCreate();
         instance = this;
-        Log.d(TAG, "NexApplication created, initializing singleton AIManager and dbExecutor...");
+        Log.d(TAG, "NexApplication created, initializing singleton AIManager, dbExecutor, and downloadCoordinator...");
         aiManager = new AIManager();
         dbExecutor = Executors.newSingleThreadExecutor(r -> new Thread(r, "nex-app-db-thread"));
+        downloadCoordinator = new ModelDownloadCoordinator(this);
     }
 
     public static NexApplication getInstance() {
@@ -31,6 +33,10 @@ public class NexApplication extends Application {
 
     public ExecutorService getDbExecutor() {
         return dbExecutor;
+    }
+
+    public ModelDownloadCoordinator getDownloadCoordinator() {
+        return downloadCoordinator;
     }
 
     @Override

@@ -500,6 +500,21 @@
                         android:textStyle="bold"
                         app:backgroundTint="@android:color/white"
                         app:cornerRadius="12dp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnCancelDownload"
+                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:layout_width="match_parent"
+                        android:layout_height="40dp"
+                        android:layout_marginTop="8dp"
+                        android:text="Cancel Download"
+                        android:textAllCaps="false"
+                        android:textColor="#FF6961"
+                        android:textSize="12sp"
+                        android:visibility="gone"
+                        app:cornerRadius="12dp"
+                        app:strokeColor="#3A2525"
+                        app:strokeWidth="1dp" />
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
 

@@ -57,6 +57,10 @@ public class DocumentHelper {
     }
 
     public static DocumentInfo parseDocument(Context context, Uri uri) {
+        return parseDocument(context, uri, true);
+    }
+
+    public static DocumentInfo parseDocument(Context context, Uri uri, boolean shouldRenderImage) {
         if (context == null || uri == null) return null;
 
         String fileName = getFileName(context, uri);
@@ -67,8 +71,10 @@ public class DocumentHelper {
         boolean isPdf = fileName != null && fileName.toLowerCase().endsWith(".pdf");
 
         if (isPdf) {
-            // 1. Render first page to image for Vision model compatibility & visual analysis
-            renderedImagePath = renderPdfPageToImage(context, uri);
+            // 1. Render first page only when Vision projector is ready (saves CPU & disk for text-only users)
+            if (shouldRenderImage) {
+                renderedImagePath = renderPdfPageToImage(context, uri);
+            }
 
             // 2. Extract text streams for Text models
             content = readPdfContent(context, uri, MAX_DOCUMENT_CHARS, fileName);
@@ -199,7 +205,8 @@ public class DocumentHelper {
             page.close();
             renderer.close();
 
-            File imagesDir = new File(context.getCacheDir(), "images");
+            // Store in persistent filesDir so Android does not evict saved attachment images under low storage
+            File imagesDir = new File(context.getFilesDir(), "images");
             if (!imagesDir.exists()) imagesDir.mkdirs();
 
             File destFile = new File(imagesDir, "pdf_render_" + System.currentTimeMillis() + ".jpg");

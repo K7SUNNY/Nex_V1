@@ -1,11 +1,6 @@
 package com.k7sunny.nexv1;
 
-import android.app.DownloadManager;
-import android.content.BroadcastReceiver;
-import android.content.Context;
 import android.content.Intent;
-import android.content.IntentFilter;
-import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
@@ -58,8 +53,8 @@ public class MainActivity extends AppCompatActivity {
     private static final String TAG_DOWNLOAD = "NexDownload";
     private static final String TAG_CHAT = "NexChat";
 
-    // Polling interval in milliseconds for download progress updates.
-    private static final int PROGRESS_POLL_INTERVAL_MS = 500;
+    // Throttle streaming UI markdown re-parses to ~25 fps for smooth rendering.
+    private static final long STREAM_UI_THROTTLE_MS = 40L;
 
     private RecyclerView recyclerView;
     private ChatAdapter chatAdapter;
@@ -77,6 +72,23 @@ public class MainActivity extends AppCompatActivity {
     private String currentSessionId;
     private String currentSessionTitle = null;
     private boolean isGenerating = false;
+    private long activeUiGenerationToken = 0;
+    private final Handler streamUiHandler = new Handler(Looper.getMainLooper());
+    private boolean streamUpdatePending = false;
+    private Message pendingStreamMessage = null;
+    private final Runnable streamUpdateRunnable = new Runnable() {
+        @Override
+        public void run() {
+            streamUpdatePending = false;
+            Message target = pendingStreamMessage;
+            if (target == null || !isGenerating) return;
+            int index = messageList.indexOf(target);
+            if (index != -1) {
+                chatAdapter.updateStreamingText(index);
+                smartScrollToBottom();
+            }
+        }
+    };
     private View fabScrollToBottom;
 
     // Image attachment UI in composer
@@ -177,21 +189,20 @@ public class MainActivity extends AppCompatActivity {
                 if (isGranted) {
                     startVoiceRecognition();
                 } else {
-                    // Toast.makeText(this, "Microphone permission is required for voice input", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(this, "Microphone permission is required for voice input", Toast.LENGTH_SHORT).show();
                 }
             });
 
     // Views used by the model download card.
     private View downloadModelCard;
     private Button btnDownloadModel;
+    private Button btnCancelDownload;
     private LinearProgressIndicator downloadProgress;
     private TextView downloadStatusText;
 
-    private long currentDownloadId = -1;
-
-    // Handler and runnable for periodic DownloadManager polling.
-    private final Handler progressHandler = new Handler(Looper.getMainLooper());
-    private Runnable progressPoller;
+    private ModelDownloadCoordinator downloadCoordinator;
+    private ModelDownloadCoordinator.Status lastHandledDownloadStatus = ModelDownloadCoordinator.Status.IDLE;
+    private final ModelDownloadCoordinator.Listener downloadListener = this::onDownloadStateChanged;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -203,9 +214,11 @@ public class MainActivity extends AppCompatActivity {
         if (getApplication() instanceof NexApplication) {
             aiManager = ((NexApplication) getApplication()).getAiManager();
             dbExecutor = ((NexApplication) getApplication()).getDbExecutor();
+            downloadCoordinator = ((NexApplication) getApplication()).getDownloadCoordinator();
         } else {
             aiManager = new AIManager();
             dbExecutor = Executors.newSingleThreadExecutor();
+            downloadCoordinator = new ModelDownloadCoordinator(this);
         }
         modelManager = new ModelManager(this);
         historyManager = new HistoryManager(this);
@@ -217,6 +230,7 @@ public class MainActivity extends AppCompatActivity {
         // Bind download-related views.
         downloadModelCard = findViewById(R.id.downloadModelCard);
         btnDownloadModel = findViewById(R.id.btnDownloadModel);
+        btnCancelDownload = findViewById(R.id.btnCancelDownload);
         downloadProgress = findViewById(R.id.downloadProgress);
         downloadStatusText = findViewById(R.id.downloadStatusText);
 
@@ -416,25 +430,31 @@ public class MainActivity extends AppCompatActivity {
             });
         }
 
-        // Synchronize active system persona prompt
+        // Synchronize active system persona prompt & thinking mode
         if (aiManager != null && preferenceManager != null) {
             aiManager.setSystemPrompt(preferenceManager.getSystemPersona());
+            aiManager.setThinkingMode(preferenceManager.getThinkingMode());
         }
 
-        // Listen for DownloadManager completion events.
-        ContextCompat.registerReceiver(this, onDownloadComplete,
-                new IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
-                ContextCompat.RECEIVER_EXPORTED);
-
         btnDownloadModel.setOnClickListener(v -> {
-            if (currentDownloadId == -1 && (preferenceManager == null || preferenceManager.getActiveDownloadId() == -1)) {
+            if (!downloadCoordinator.isAnyDownloadActive()) {
                 startModelDownload();
             } else {
                 Toast.makeText(this, "Download already in progress", Toast.LENGTH_SHORT).show();
             }
         });
 
+        if (btnCancelDownload != null) {
+            btnCancelDownload.setOnClickListener(v -> {
+                downloadCoordinator.cancelActiveDownload();
+                Toast.makeText(this, "Download cancelled", Toast.LENGTH_SHORT).show();
+            });
+        }
+
+        downloadCoordinator.addListener(downloadListener);
+
         // Check model status on startup and update the screen.
+        downloadCoordinator.syncState();
         checkModelStatus();
         updateTokenCount("");
     }
@@ -448,178 +468,116 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    // Handles the callback when DownloadManager finishes a download.
+    private void onDownloadStateChanged(ModelDownloadCoordinator.DownloadState state) {
+        if (isFinishing() || isDestroyed()) return;
+        ModelDownloadCoordinator.Status previous = lastHandledDownloadStatus;
+        lastHandledDownloadStatus = state.status;
 
-    private final BroadcastReceiver onDownloadComplete = new BroadcastReceiver() {
-        @Override
-        public void onReceive(Context context, Intent intent) {
-            long id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1);
-            if (id != currentDownloadId) return;
-
-            // Stop polling because the download has finished.
-            stopProgressPolling();
-
-            // Read the final download status.
-            DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
-            DownloadManager.Query query = new DownloadManager.Query().setFilterById(id);
-
-            boolean success = false;
-            int reason = -1;
-            try (Cursor cursor = dm.query(query)) {
-                if (cursor != null && cursor.moveToFirst()) {
-                    int statusCol = cursor.getColumnIndex(DownloadManager.COLUMN_STATUS);
-                    int reasonCol = cursor.getColumnIndex(DownloadManager.COLUMN_REASON);
-                    if (statusCol != -1) {
-                        int status = cursor.getInt(statusCol);
-                        success = (status == DownloadManager.STATUS_SUCCESSFUL);
-                    }
-                    if (reasonCol != -1) {
-                        reason = cursor.getInt(reasonCol);
-                    }
+        switch (state.status) {
+            case DOWNLOADING:
+            case PAUSED:
+                downloadModelCard.setVisibility(View.VISIBLE);
+                downloadProgress.setVisibility(View.VISIBLE);
+                downloadProgress.setIndeterminate(state.indeterminate);
+                if (!state.indeterminate) {
+                    downloadProgress.setMax(100);
+                    downloadProgress.setProgress(state.progressPercent);
                 }
-            }
-
-            // Clear the active download ID in either case.
-            currentDownloadId = -1;
-            preferenceManager.setActiveDownloadId(-1);
-
-            if (success) {
-                Log.d(TAG_DOWNLOAD, "Download succeeded, checking model...");
-                // Toast.makeText(context, "Model downloaded!", Toast.LENGTH_SHORT).show();
-                checkModelStatus(); // Load the model and refresh UI state.
-            } else {
-                Log.e(TAG_DOWNLOAD, "Download failed or was cancelled, reason: " + reason);
-                // Toast.makeText(context, "Download failed (reason: " + reason + "). Please try again.", Toast.LENGTH_SHORT).show();
-                setDownloadIdleState("Download failed (reason: " + reason + "). Tap to retry.");
-            }
-        }
-    };
-
-    // Poll DownloadManager for byte-level progress updates.
-
-    /**
-     * Starts polling DownloadManager every PROGRESS_POLL_INTERVAL_MS ms
-     * to get real byte progress and update the progress bar + status text.
-     */
-    private void startProgressPolling() {
-        progressPoller = new Runnable() {
-            @Override
-            public void run() {
-                if (currentDownloadId == -1) return; // Download already finished or canceled.
-
-                DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
-                DownloadManager.Query query = new DownloadManager.Query()
-                        .setFilterById(currentDownloadId);
-
-                try (Cursor cursor = dm.query(query)) {
-                    if (cursor != null && cursor.moveToFirst()) {
-                        int bytesDownloadedCol = cursor.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR);
-                        int bytesTotalCol = cursor.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES);
-                        int statusCol = cursor.getColumnIndex(DownloadManager.COLUMN_STATUS);
-
-                        if (bytesDownloadedCol != -1 && bytesTotalCol != -1 && statusCol != -1) {
-                            long downloaded = cursor.getLong(bytesDownloadedCol);
-                            long total = cursor.getLong(bytesTotalCol);
-                            int status = cursor.getInt(statusCol);
-
-                            if (status == DownloadManager.STATUS_SUCCESSFUL) {
-                                stopProgressPolling();
-                                currentDownloadId = -1;
-                                preferenceManager.setActiveDownloadId(-1);
-                                checkModelStatus();
-                                return;
-                            }
-
-                            if (status == DownloadManager.STATUS_FAILED) {
-                                int reasonCol = cursor.getColumnIndex(DownloadManager.COLUMN_REASON);
-                                int reason = -1;
-                                if (reasonCol != -1) {
-                                    reason = cursor.getInt(reasonCol);
-                                }
-                                stopProgressPolling();
-                                currentDownloadId = -1;
-                                preferenceManager.setActiveDownloadId(-1);
-                                setDownloadIdleState("Download failed (reason: " + reason + "). Tap to retry.");
-                                return;
-                            }
-
-                            if (total > 0) {
-                                // Update determinate progress when total size is known.
-                                int percent = (int) ((downloaded * 100L) / total);
-                                downloadProgress.setIndeterminate(false);
-                                downloadProgress.setMax(100);
-                                downloadProgress.setProgress(percent);
-
-                                // Show progress in MB for readability.
-                                long downloadedMB = downloaded / (1024 * 1024);
-                                long totalMB = total / (1024 * 1024);
-                                downloadStatusText.setText(
-                                        "Downloading... " + downloadedMB + " MB / " + totalMB + " MB (" + percent + "%)");
-                            } else {
-                                // Keep indeterminate mode when total size is unknown.
-                                downloadProgress.setIndeterminate(true);
-                                downloadStatusText.setText("Downloading model... Please wait.");
-                            }
-                        }
-                    }
+                btnDownloadModel.setEnabled(false);
+                btnDownloadModel.setText(state.isMmproj()
+                        ? (state.status == ModelDownloadCoordinator.Status.PAUSED ? "Vision Paused" : "Downloading Vision...")
+                        : (state.status == ModelDownloadCoordinator.Status.PAUSED ? "Download Paused" : "Downloading Model..."));
+                if (btnCancelDownload != null) {
+                    btnCancelDownload.setVisibility(View.VISIBLE);
                 }
+                downloadStatusText.setText(state.message);
+                break;
 
-                // Queue the next progress check.
-                progressHandler.postDelayed(this, PROGRESS_POLL_INTERVAL_MS);
-            }
-        };
-        progressHandler.post(progressPoller);
-    }
+            case VERIFYING:
+                downloadModelCard.setVisibility(View.VISIBLE);
+                downloadProgress.setVisibility(View.VISIBLE);
+                downloadProgress.setIndeterminate(true);
+                btnDownloadModel.setEnabled(false);
+                btnDownloadModel.setText("Verifying...");
+                if (btnCancelDownload != null) {
+                    btnCancelDownload.setVisibility(View.GONE);
+                }
+                downloadStatusText.setText(state.message);
+                break;
 
-    private void stopProgressPolling() {
-        if (progressPoller != null) {
-            progressHandler.removeCallbacks(progressPoller);
-            progressPoller = null;
+            case SUCCEEDED:
+                if (btnCancelDownload != null) {
+                    btnCancelDownload.setVisibility(View.GONE);
+                }
+                if (previous != ModelDownloadCoordinator.Status.SUCCEEDED && state.message != null && !state.message.isEmpty()) {
+                    Toast.makeText(this, state.message, Toast.LENGTH_SHORT).show();
+                }
+                checkModelStatus();
+                break;
+
+            case FAILED:
+                if (btnCancelDownload != null) {
+                    btnCancelDownload.setVisibility(View.GONE);
+                }
+                setDownloadIdleState(state.message != null && !state.message.isEmpty()
+                        ? state.message
+                        : "Download failed. Tap to retry.");
+                if (previous != ModelDownloadCoordinator.Status.FAILED && state.message != null && !state.message.isEmpty()) {
+                    Toast.makeText(this, state.message, Toast.LENGTH_LONG).show();
+                }
+                break;
+
+            case CANCELLED:
+                if (btnCancelDownload != null) {
+                    btnCancelDownload.setVisibility(View.GONE);
+                }
+                checkModelStatus();
+                break;
+
+            case IDLE:
+            default:
+                if (btnCancelDownload != null) {
+                    btnCancelDownload.setVisibility(View.GONE);
+                }
+                break;
         }
     }
 
-    // Update UI based on whether a valid model exists.
+    // Update UI based on whether a valid model exists (fast checks — no header I/O on UI thread).
 
     private void checkModelStatus() {
         String modelKey = preferenceManager.getSelectedModel();
-        long activeDownload = preferenceManager != null ? preferenceManager.getActiveDownloadId() : -1;
-        if (currentDownloadId != -1 || activeDownload != -1) {
-            long downloadId = currentDownloadId != -1 ? currentDownloadId : activeDownload;
-            currentDownloadId = downloadId;
-            downloadModelCard.setVisibility(View.VISIBLE);
-            downloadProgress.setVisibility(View.VISIBLE);
-            btnDownloadModel.setEnabled(false);
-            if (modelManager.isModelDownloaded(modelKey)) {
-                btnDownloadModel.setText("Downloading Vision...");
-                downloadStatusText.setText("Downloading companion vision projector...");
-            } else {
-                btnDownloadModel.setText("Downloading Model...");
-                downloadStatusText.setText("Downloading core AI engine (" + modelManager.getModelSize(modelKey) + ")...");
-            }
-            startProgressPolling();
+        if (downloadCoordinator.isAnyDownloadActive()) {
+            onDownloadStateChanged(downloadCoordinator.getState());
             return;
         }
 
-        if (modelManager.isModelDownloaded()) {
+        if (modelManager.isModelDownloadedFast(modelKey)) {
             downloadModelCard.setVisibility(View.GONE);
             downloadProgress.setVisibility(View.GONE);
+            if (btnCancelDownload != null) {
+                btnCancelDownload.setVisibility(View.GONE);
+            }
 
             String modelPath = modelManager.getModelPath();
-            if (modelManager.isMmprojDownloaded(modelKey)) {
+            if (modelManager.isMmprojDownloadedFast(modelKey)) {
                 String mmprojPath = modelManager.getMmprojPath();
                 Log.d(TAG, "Model with vision projector found, loading: " + modelPath + ", mmproj: " + mmprojPath);
                 aiManager.loadVisionModel(modelPath, mmprojPath);
             } else if (modelManager.isMmprojFilePresentWithCorrectSize(modelKey) && !modelManager.isMmprojVerified(modelKey)) {
-                verifyModelInBackground();
+                downloadCoordinator.verifyExistingAsset(modelKey, ModelDownloadCoordinator.ASSET_MMPROJ);
             } else {
                 Log.d(TAG, "Model found and verified, loading text: " + modelPath);
                 aiManager.loadModel(modelPath);
             }
         } else if (modelManager.isModelFilePresentWithCorrectSize(modelKey) && !modelManager.isModelVerified(modelKey)) {
-            verifyModelInBackground();
+            downloadCoordinator.verifyExistingAsset(modelKey, ModelDownloadCoordinator.ASSET_MODEL);
         } else {
             downloadModelCard.setVisibility(View.VISIBLE);
             downloadProgress.setVisibility(View.GONE);
+            if (btnCancelDownload != null) {
+                btnCancelDownload.setVisibility(View.GONE);
+            }
             btnDownloadModel.setEnabled(true);
             btnDownloadModel.setText("Download Model");
 
@@ -628,64 +586,29 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    private void verifyModelInBackground() {
-        downloadModelCard.setVisibility(View.VISIBLE);
-        btnDownloadModel.setEnabled(false);
-        downloadProgress.setVisibility(View.VISIBLE);
-        downloadProgress.setIndeterminate(true);
-        downloadStatusText.setText("Verifying AI Model integrity...");
-
-        new Thread(() -> {
-            boolean success = modelManager.verifyModelHash();
-            runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
-                if (success) {
-                    checkModelStatus();
-                } else {
-                    // Toast.makeText(this, "Verification failed! Corrupted model.", Toast.LENGTH_LONG).show();
-                    setDownloadIdleState("Model verification failed. Please re-download.");
-                }
-            });
-        }).start();
-    }
-
     private void startModelDownload() {
-        btnDownloadModel.setEnabled(false);
-        btnDownloadModel.setText("Downloading...");
-        downloadProgress.setVisibility(View.VISIBLE);
-        downloadProgress.setIndeterminate(true); // Stay indeterminate until total size is available.
-        downloadStatusText.setText("Starting download...");
-
-        currentDownloadId = modelManager.downloadModel();
-
-        if (currentDownloadId != -1) {
-            Log.d(TAG_DOWNLOAD, "Download started with ID: " + currentDownloadId);
-            preferenceManager.setActiveDownloadId(currentDownloadId);
-            // Toast.makeText(this, "Download started", Toast.LENGTH_SHORT).show();
-            startProgressPolling(); // Start polling for real-time byte progress.
-        } else {
-            Log.e(TAG_DOWNLOAD, "DownloadManager failed to enqueue");
-            // Toast.makeText(this, "Failed to start download", Toast.LENGTH_SHORT).show();
-            setDownloadIdleState("Could not start download. Tap to retry.");
+        String modelKey = preferenceManager.getSelectedModel();
+        if (!downloadCoordinator.startModelDownload(modelKey)) {
+            ModelDownloadCoordinator.DownloadState state = downloadCoordinator.getState();
+            if (state.status == ModelDownloadCoordinator.Status.FAILED) {
+                setDownloadIdleState(state.message);
+            } else {
+                Toast.makeText(this, "Download already in progress", Toast.LENGTH_SHORT).show();
+            }
         }
     }
 
     private void startMmprojDownload() {
-        btnDownloadModel.setEnabled(false);
-        btnDownloadModel.setText("Downloading Vision...");
-        downloadModelCard.setVisibility(View.VISIBLE);
-        downloadProgress.setVisibility(View.VISIBLE);
-        downloadProgress.setIndeterminate(true);
-        downloadStatusText.setText("Starting companion vision projector download...");
-
-        currentDownloadId = modelManager.downloadMmproj();
-        if (currentDownloadId != -1) {
-            Log.d(TAG_DOWNLOAD, "Vision projector download started with ID: " + currentDownloadId);
-            preferenceManager.setActiveDownloadId(currentDownloadId);
-            startProgressPolling();
-        } else {
-            Log.e(TAG_DOWNLOAD, "DownloadManager failed to enqueue mmproj");
-            setDownloadIdleState("Could not start vision download. Tap to retry.");
+        String modelKey = preferenceManager.getSelectedModel();
+        if (downloadCoordinator.isAnyDownloadActive()) {
+            Toast.makeText(this, "Another download is already in progress", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!downloadCoordinator.startMmprojDownload(modelKey)) {
+            ModelDownloadCoordinator.DownloadState state = downloadCoordinator.getState();
+            if (state.status == ModelDownloadCoordinator.Status.FAILED) {
+                setDownloadIdleState(state.message);
+            }
         }
     }
 
@@ -704,8 +627,11 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void showModelSelection() {
-        long activeId = preferenceManager.getActiveDownloadId();
-        if (activeId != -1 || currentDownloadId != -1) {
+        if (isGenerating) {
+            Toast.makeText(this, "Stop generation before changing models.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (downloadCoordinator.isAnyDownloadActive()) {
             Toast.makeText(this, "Cannot change model while a download is in progress.", Toast.LENGTH_SHORT).show();
             return;
         }
@@ -721,8 +647,12 @@ public class MainActivity extends AppCompatActivity {
 
         final ModelAdapter[] adapterHolder = new ModelAdapter[1];
         adapterHolder[0] = new ModelAdapter(modelItems, preferenceManager.getSelectedModel(), item -> {
-            long currentActiveId = preferenceManager.getActiveDownloadId();
-            if (currentActiveId != -1 || currentDownloadId != -1) {
+            if (isGenerating) {
+                Toast.makeText(this, "Stop generation before changing models.", Toast.LENGTH_SHORT).show();
+                dialog.dismiss();
+                return;
+            }
+            if (downloadCoordinator.isAnyDownloadActive()) {
                 Toast.makeText(this, "Cannot change model while a download is in progress.", Toast.LENGTH_SHORT).show();
                 dialog.dismiss();
                 return;
@@ -741,6 +671,11 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void loadSession(String sessionId) {
+        if (isGenerating) {
+            cancelGeneration();
+        }
+        activeUiGenerationToken++;
+        flushOrClearPendingStreamUpdate();
         currentSessionId = sessionId;
         dbExecutor.execute(() -> {
             String title = historyManager.getSessionTitle(sessionId);
@@ -783,8 +718,18 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void startNewChat() {
+        if (isGenerating) {
+            cancelGeneration();
+        }
+        activeUiGenerationToken++;
+        flushOrClearPendingStreamUpdate();
         messageList.clear();
         chatAdapter.notifyDataSetChanged();
+        if (messageInput != null) {
+            messageInput.setText("");
+        }
+        clearSelectedImage();
+        clearSelectedDocument();
         if (welcomeContainer != null) {
             welcomeContainer.setVisibility(View.VISIBLE);
         }
@@ -798,6 +743,20 @@ public class MainActivity extends AppCompatActivity {
         // Also clear AI history
         aiManager.clearHistory();
         updateTokenCount("");
+    }
+
+    private void scheduleStreamUiUpdate(Message target) {
+        pendingStreamMessage = target;
+        if (!streamUpdatePending) {
+            streamUpdatePending = true;
+            streamUiHandler.postDelayed(streamUpdateRunnable, STREAM_UI_THROTTLE_MS);
+        }
+    }
+
+    private void flushOrClearPendingStreamUpdate() {
+        streamUiHandler.removeCallbacks(streamUpdateRunnable);
+        streamUpdatePending = false;
+        pendingStreamMessage = null;
     }
 
     private String getActiveSessionTitle() {
@@ -828,13 +787,49 @@ public class MainActivity extends AppCompatActivity {
     private void setDownloadIdleState(String statusMessage) {
         String modelKey = preferenceManager != null ? preferenceManager.getSelectedModel() : "";
         btnDownloadModel.setEnabled(true);
-        if ("vision".equals(modelKey) && modelManager.isModelFilePresentWithCorrectSize("vision") && modelManager.isModelVerified("vision")) {
-            btnDownloadModel.setText("Download Projector");
+        if (modelManager.isModelDownloadedFast(modelKey) && !modelManager.isMmprojDownloadedFast(modelKey)) {
+            btnDownloadModel.setText("Download Vision");
         } else {
             btnDownloadModel.setText("Download Model");
         }
+        downloadModelCard.setVisibility(View.VISIBLE);
         downloadProgress.setVisibility(View.GONE);
+        if (btnCancelDownload != null) {
+            btnCancelDownload.setVisibility(View.GONE);
+        }
         downloadStatusText.setText(statusMessage);
+    }
+
+    private void showVisionRequiredDialog(String modelKey, boolean allowSendTextOnly, Runnable onSendTextOnly, Runnable onCancel) {
+        if (downloadCoordinator.isMmprojDownloadActiveFor(modelKey)) {
+            ModelDownloadCoordinator.DownloadState state = downloadCoordinator.getState();
+            Toast.makeText(this, "Vision projector download in progress: " + state.message, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (downloadCoordinator.isAnyDownloadActive()) {
+            Toast.makeText(this, "Another download is currently in progress. Please wait for it to finish.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (modelManager.isMmprojFilePresentWithCorrectSize(modelKey) && !modelManager.isMmprojVerified(modelKey)) {
+            Toast.makeText(this, "Verifying vision projector integrity...", Toast.LENGTH_SHORT).show();
+            downloadCoordinator.verifyExistingAsset(modelKey, ModelDownloadCoordinator.ASSET_MMPROJ);
+            return;
+        }
+
+        com.google.android.material.dialog.MaterialAlertDialogBuilder builder =
+                new com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
+                        .setTitle("Vision Projector Required")
+                        .setMessage("To analyze images & OCR with " + modelManager.getModelDisplayName(modelKey)
+                                + ", download the companion vision projector (" + modelManager.getMmprojSize(modelKey) + ").")
+                        .setPositiveButton("Download Vision", (d, w) -> startMmprojDownload())
+                        .setNegativeButton("Cancel", (d, w) -> {
+                            if (onCancel != null) onCancel.run();
+                        });
+
+        if (allowSendTextOnly && onSendTextOnly != null) {
+            builder.setNeutralButton("Send Text Only", (d, w) -> onSendTextOnly.run());
+        }
+        builder.show();
     }
 
     // Send a user message and render the model response.
@@ -865,29 +860,33 @@ public class MainActivity extends AppCompatActivity {
         }
 
         // If vision model is active and document has a rendered page image, pass it to vision inference
+        String modelKey = preferenceManager.getSelectedModel();
         String nativeImagePath = imgPath;
-        if (nativeImagePath == null && docRenderedImage != null && modelManager.isVisionModel()) {
+        if (nativeImagePath == null && docRenderedImage != null && modelManager.isMmprojDownloadedFast(modelKey)) {
             nativeImagePath = docRenderedImage;
         }
 
         if (nativeImagePath != null && !nativeImagePath.isEmpty()) {
-            String modelKey = preferenceManager.getSelectedModel();
-            if (!modelManager.isMmprojDownloaded(modelKey)) {
-                new com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
-                        .setTitle("Vision Projector Required")
-                        .setMessage("To analyze images & OCR with " + modelManager.getModelDisplayName(modelKey) + ", download the companion vision projector (" + modelManager.getMmprojSize(modelKey) + ").")
-                        .setPositiveButton("Download Vision", (d, w) -> {
-                            startMmprojDownload();
-                        })
-                        .setNeutralButton("Send Text Only", (d, w) -> {
-                            clearSelectedImage();
-                            clearSelectedDocument();
-                            sendMessage();
-                        })
-                        .setNegativeButton("Cancel", null)
-                        .show();
+            File imgFile = new File(nativeImagePath);
+            if (!imgFile.exists()) {
+                Toast.makeText(this, "Attached image file is no longer available. Please re-attach it.", Toast.LENGTH_SHORT).show();
+                clearSelectedImage();
                 return;
-            } else if (!aiManager.isVisionModel()) {
+            }
+            if (!modelManager.isMmprojDownloadedFast(modelKey)) {
+                final boolean hasTextOrDoc = !text.isEmpty() || (docText != null && !docText.isEmpty());
+                showVisionRequiredDialog(modelKey, hasTextOrDoc, () -> {
+                    // Only clear the image — preserve any typed text or attached document text!
+                    clearSelectedImage();
+                    attachedDocRenderedImage = null;
+                    if (!messageInput.getText().toString().trim().isEmpty() || (attachedDocText != null && !attachedDocText.isEmpty())) {
+                        sendMessage();
+                    } else {
+                        Toast.makeText(this, "Add a message to send text only.", Toast.LENGTH_SHORT).show();
+                    }
+                }, null);
+                return;
+            } else if (!aiManager.isVisionModel() && modelManager.isModelDownloadedFast(modelKey)) {
                 aiManager.loadVisionModel(modelManager.getModelPath(), modelManager.getMmprojPath());
             }
         }
@@ -921,9 +920,16 @@ public class MainActivity extends AppCompatActivity {
 
         long startTime = System.currentTimeMillis();
         final String finalUserPrompt = text;
+        final String sessionIdAtCallTime = currentSessionId;
+        final long myGenToken = ++activeUiGenerationToken;
         aiManager.generateResponse(promptToSend, nativeImagePath, new AIManager.ResponseCallback() {
             @Override
             public void onResponse(String response) {
+                if (isFinishing() || isDestroyed()) return;
+                if (myGenToken != activeUiGenerationToken || !sessionIdAtCallTime.equals(currentSessionId)) {
+                    return;
+                }
+                flushOrClearPendingStreamUpdate();
                 setGeneratingState(false);
                 long duration = System.currentTimeMillis() - startTime;
                 Log.d(TAG_CHAT, "AI response (" + duration + "ms): " + response);
@@ -939,7 +945,7 @@ public class MainActivity extends AppCompatActivity {
                     String title = getActiveSessionTitle();
                     List<Message> copyListForDb2 = deepCopyMessageList(messageList);
                     dbExecutor.execute(() -> {
-                        historyManager.saveSession(new ChatSession(currentSessionId, title, System.currentTimeMillis()), copyListForDb2);
+                        historyManager.saveSession(new ChatSession(sessionIdAtCallTime, title, System.currentTimeMillis()), copyListForDb2);
                     });
                     updateTokenCount("");
 
@@ -955,21 +961,39 @@ public class MainActivity extends AppCompatActivity {
             }
 
             @Override
+            public void onCancelled(String partialResponse) {
+                // Keep whatever partial response cancelGeneration() finalized; never overwrite with "Generation stopped."
+                if (myGenToken != activeUiGenerationToken || !sessionIdAtCallTime.equals(currentSessionId)) {
+                    return;
+                }
+                flushOrClearPendingStreamUpdate();
+                setGeneratingState(false);
+            }
+
+            @Override
             public void onToken(String token) {
+                if (isFinishing() || isDestroyed()) return;
+                if (myGenToken != activeUiGenerationToken || !sessionIdAtCallTime.equals(currentSessionId)) {
+                    return;
+                }
                 int index = messageList.indexOf(typingMessage);
                 if (index != -1) {
                     Message msg = messageList.get(index);
+                    boolean firstToken = (msg.getType() == Message.TYPE_TYPING);
                     // If it's still marked as typing, change it to AI type on first token
-                    if (msg.getType() == Message.TYPE_TYPING) {
+                    if (firstToken) {
                         msg.setType(Message.TYPE_AI);
                         msg.setModelName(activeModelName);
                         triggerHapticFeedback(recyclerView, android.view.HapticFeedbackConstants.CONFIRM);
                     }
-                    msg.setText(msg.getText() + token);
+                    msg.appendText(token);
 
-                    // Use efficient partial-bind update instead of full notifyItemChanged
-                    chatAdapter.updateStreamingText(index);
-                    smartScrollToBottom();
+                    if (firstToken) {
+                        chatAdapter.updateStreamingText(index);
+                        smartScrollToBottom();
+                    } else {
+                        scheduleStreamUiUpdate(msg);
+                    }
                 }
             }
 
@@ -992,6 +1016,22 @@ public class MainActivity extends AppCompatActivity {
 
         String promptText = userMsg.getText();
         String imgPath = userMsg.getImageUri();
+
+        // Validate image & vision projector BEFORE deleting existing reply history
+        if (imgPath != null && !imgPath.isEmpty()) {
+            String modelKey = preferenceManager.getSelectedModel();
+            File imgFile = new File(imgPath);
+            if (!imgFile.exists()) {
+                Toast.makeText(this, "Original image file is missing and cannot be regenerated.", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            if (!modelManager.isMmprojDownloadedFast(modelKey)) {
+                showVisionRequiredDialog(modelKey, false, null, null);
+                return;
+            } else if (!aiManager.isVisionModel() && modelManager.isModelDownloadedFast(modelKey)) {
+                aiManager.loadVisionModel(modelManager.getModelPath(), modelManager.getMmprojPath());
+            }
+        }
 
         // Remove the target AI message and all subsequent messages in the list
         int originalSize = messageList.size();
@@ -1017,9 +1057,16 @@ public class MainActivity extends AppCompatActivity {
         setGeneratingState(true);
 
         long startTime = System.currentTimeMillis();
+        final String sessionIdAtCallTime = currentSessionId;
+        final long myGenToken = ++activeUiGenerationToken;
         aiManager.generateResponse(promptText, imgPath, new AIManager.ResponseCallback() {
             @Override
             public void onResponse(String response) {
+                if (isFinishing() || isDestroyed()) return;
+                if (myGenToken != activeUiGenerationToken || !sessionIdAtCallTime.equals(currentSessionId)) {
+                    return;
+                }
+                flushOrClearPendingStreamUpdate();
                 setGeneratingState(false);
                 long duration = System.currentTimeMillis() - startTime;
                 Log.d(TAG_CHAT, "AI response (" + duration + "ms): " + response);
@@ -1035,7 +1082,7 @@ public class MainActivity extends AppCompatActivity {
                     String title = getActiveSessionTitle();
                     List<Message> copyListForDb = deepCopyMessageList(messageList);
                     dbExecutor.execute(() -> {
-                        historyManager.saveSession(new ChatSession(currentSessionId, title, System.currentTimeMillis()), copyListForDb);
+                        historyManager.saveSession(new ChatSession(sessionIdAtCallTime, title, System.currentTimeMillis()), copyListForDb);
                     });
                     updateTokenCount("");
 
@@ -1050,18 +1097,36 @@ public class MainActivity extends AppCompatActivity {
             }
 
             @Override
+            public void onCancelled(String partialResponse) {
+                if (myGenToken != activeUiGenerationToken || !sessionIdAtCallTime.equals(currentSessionId)) {
+                    return;
+                }
+                flushOrClearPendingStreamUpdate();
+                setGeneratingState(false);
+            }
+
+            @Override
             public void onToken(String token) {
+                if (isFinishing() || isDestroyed()) return;
+                if (myGenToken != activeUiGenerationToken || !sessionIdAtCallTime.equals(currentSessionId)) {
+                    return;
+                }
                 int index = messageList.indexOf(typingMessage);
                 if (index != -1) {
                     Message msg = messageList.get(index);
-                    if (msg.getType() == Message.TYPE_TYPING) {
+                    boolean firstToken = (msg.getType() == Message.TYPE_TYPING);
+                    if (firstToken) {
                         msg.setType(Message.TYPE_AI);
                         msg.setModelName(activeModelName);
                         triggerHapticFeedback(recyclerView, android.view.HapticFeedbackConstants.CONFIRM);
                     }
-                    msg.setText(msg.getText() + token);
-                    chatAdapter.updateStreamingText(index);
-                    smartScrollToBottom();
+                    msg.appendText(token);
+                    if (firstToken) {
+                        chatAdapter.updateStreamingText(index);
+                        smartScrollToBottom();
+                    } else {
+                        scheduleStreamUiUpdate(msg);
+                    }
                 }
             }
 
@@ -1107,7 +1172,7 @@ public class MainActivity extends AppCompatActivity {
                     "application/octet-stream"
             });
         } catch (Exception e) {
-            // Toast.makeText(this, "Unable to open document picker", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "Unable to open document picker", Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -1122,7 +1187,9 @@ public class MainActivity extends AppCompatActivity {
         clearSelectedImage(); // keep either image or document
 
         dbExecutor.execute(() -> {
-            DocumentHelper.DocumentInfo info = DocumentHelper.parseDocument(MainActivity.this, uri);
+            String modelKey = preferenceManager.getSelectedModel();
+            boolean shouldRenderPdf = modelManager.isMmprojDownloadedFast(modelKey);
+            DocumentHelper.DocumentInfo info = DocumentHelper.parseDocument(MainActivity.this, uri, shouldRenderPdf);
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) return;
                 if (info != null && info.content != null && !info.content.trim().isEmpty()) {
@@ -1139,6 +1206,7 @@ public class MainActivity extends AppCompatActivity {
                     }
                 } else {
                     clearSelectedDocument();
+                    Toast.makeText(MainActivity.this, "Could not read text from this document.", Toast.LENGTH_SHORT).show();
                 }
             });
         });
@@ -1170,98 +1238,126 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void handleSelectedImage(Uri uri) {
-        try {
-            File imagesDir = new File(getCacheDir(), "images");
-            if (!imagesDir.exists()) {
-                imagesDir.mkdirs();
-            }
-            File destFile = new File(imagesDir, "attach_" + System.currentTimeMillis() + ".jpg");
+        if (uri == null) return;
+        Toast.makeText(this, "Preparing image...", Toast.LENGTH_SHORT).show();
+        dbExecutor.execute(() -> {
+            try {
+                // Use persistent filesDir so Android won't evict user attachment images under low storage
+                File imagesDir = new File(getFilesDir(), "images");
+                if (!imagesDir.exists()) {
+                    imagesDir.mkdirs();
+                }
+                File destFile = new File(imagesDir, "attach_" + System.currentTimeMillis() + ".jpg");
 
-            Bitmap bitmap = null;
-            int maxTarget = 720; // Fast mobile CPU inference (~3-5s), low memory, crisp OCR/vision
-            try (InputStream in = getContentResolver().openInputStream(uri)) {
-                if (in != null) {
-                    BitmapFactory.Options options = new BitmapFactory.Options();
-                    options.inJustDecodeBounds = true;
-                    BitmapFactory.decodeStream(in, null, options);
-
-                    int maxDim = Math.max(options.outWidth, options.outHeight);
-                    int sampleSize = 1;
-                    while (maxDim / sampleSize > maxTarget * 2) {
-                        sampleSize *= 2;
+                int rotationDegrees = 0;
+                try (InputStream exifIn = getContentResolver().openInputStream(uri)) {
+                    if (exifIn != null) {
+                        android.media.ExifInterface exif = new android.media.ExifInterface(exifIn);
+                        int orientation = exif.getAttributeInt(
+                                android.media.ExifInterface.TAG_ORIENTATION,
+                                android.media.ExifInterface.ORIENTATION_NORMAL);
+                        if (orientation == android.media.ExifInterface.ORIENTATION_ROTATE_90) rotationDegrees = 90;
+                        else if (orientation == android.media.ExifInterface.ORIENTATION_ROTATE_180) rotationDegrees = 180;
+                        else if (orientation == android.media.ExifInterface.ORIENTATION_ROTATE_270) rotationDegrees = 270;
                     }
-
-                    BitmapFactory.Options decodeOptions = new BitmapFactory.Options();
-                    decodeOptions.inSampleSize = sampleSize;
-                    try (InputStream in2 = getContentResolver().openInputStream(uri)) {
-                        bitmap = BitmapFactory.decodeStream(in2, null, decodeOptions);
-                    }
-                }
-            }
-
-            if (bitmap != null) {
-                int width = bitmap.getWidth();
-                int height = bitmap.getHeight();
-                float ratio = Math.min((float) maxTarget / width, (float) maxTarget / height);
-                if (ratio > 1.0f) ratio = 1.0f;
-                int targetW = Math.round(width * ratio);
-                int targetH = Math.round(height * ratio);
-                // Ensure dimensions are multiples of 28 for Qwen2.5-VL patch grid
-                targetW = Math.max(28, (targetW / 28) * 28);
-                targetH = Math.max(28, (targetH / 28) * 28);
-                Bitmap scaled = Bitmap.createScaledBitmap(bitmap, targetW, targetH, true);
-                if (scaled != bitmap) {
-                    bitmap.recycle();
-                    bitmap = scaled;
+                } catch (Exception e) {
+                    Log.w(TAG, "EXIF read skipped", e);
                 }
 
-                try (OutputStream out = new FileOutputStream(destFile)) {
-                    bitmap.compress(Bitmap.CompressFormat.JPEG, 100, out);
-                }
-                bitmap.recycle();
-            } else {
-                try (InputStream in = getContentResolver().openInputStream(uri);
-                     OutputStream out = new FileOutputStream(destFile)) {
+                Bitmap bitmap = null;
+                int maxTarget = 720; // Fast mobile CPU inference (~3-5s), low memory, crisp OCR/vision
+                try (InputStream in = getContentResolver().openInputStream(uri)) {
                     if (in != null) {
-                        byte[] buffer = new byte[8192];
-                        int read;
-                        while ((read = in.read(buffer)) != -1) {
-                            out.write(buffer, 0, read);
+                        BitmapFactory.Options options = new BitmapFactory.Options();
+                        options.inJustDecodeBounds = true;
+                        BitmapFactory.decodeStream(in, null, options);
+
+                        int maxDim = Math.max(options.outWidth, options.outHeight);
+                        int sampleSize = 1;
+                        while (maxDim / sampleSize > maxTarget * 2) {
+                            sampleSize *= 2;
+                        }
+
+                        BitmapFactory.Options decodeOptions = new BitmapFactory.Options();
+                        decodeOptions.inSampleSize = sampleSize;
+                        try (InputStream in2 = getContentResolver().openInputStream(uri)) {
+                            bitmap = BitmapFactory.decodeStream(in2, null, decodeOptions);
                         }
                     }
                 }
-            }
 
-            selectedImagePath = destFile.getAbsolutePath();
-            clearSelectedDocument();
-            if (ivComposerPreview != null) {
-                ivComposerPreview.setImageURI(Uri.fromFile(destFile));
-            }
-            if (layoutImagePreview != null) {
-                layoutImagePreview.setVisibility(View.VISIBLE);
-            }
+                if (bitmap != null) {
+                    if (rotationDegrees != 0) {
+                        android.graphics.Matrix matrix = new android.graphics.Matrix();
+                        matrix.postRotate(rotationDegrees);
+                        Bitmap rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.getWidth(), bitmap.getHeight(), matrix, true);
+                        if (rotated != bitmap) {
+                            bitmap.recycle();
+                            bitmap = rotated;
+                        }
+                    }
 
-            // If vision projector is already downloaded, ensure vision model is loaded
-            String modelKey = preferenceManager.getSelectedModel();
-            if (modelManager.isMmprojDownloaded(modelKey)) {
-                if (!aiManager.isVisionModel() && modelManager.isModelDownloaded(modelKey)) {
-                    aiManager.loadVisionModel(modelManager.getModelPath(), modelManager.getMmprojPath());
+                    int width = bitmap.getWidth();
+                    int height = bitmap.getHeight();
+                    float ratio = Math.min((float) maxTarget / width, (float) maxTarget / height);
+                    if (ratio > 1.0f) ratio = 1.0f;
+                    int targetW = Math.round(width * ratio);
+                    int targetH = Math.round(height * ratio);
+                    // Ensure dimensions are multiples of 28 for Qwen VL patch grid
+                    targetW = Math.max(28, (targetW / 28) * 28);
+                    targetH = Math.max(28, (targetH / 28) * 28);
+                    Bitmap scaled = Bitmap.createScaledBitmap(bitmap, targetW, targetH, true);
+                    if (scaled != bitmap) {
+                        bitmap.recycle();
+                        bitmap = scaled;
+                    }
+
+                    try (OutputStream out = new FileOutputStream(destFile)) {
+                        bitmap.compress(Bitmap.CompressFormat.JPEG, 88, out);
+                    }
+                    bitmap.recycle();
+                } else {
+                    try (InputStream in = getContentResolver().openInputStream(uri);
+                         OutputStream out = new FileOutputStream(destFile)) {
+                        if (in != null) {
+                            byte[] buffer = new byte[8192];
+                            int read;
+                            while ((read = in.read(buffer)) != -1) {
+                                out.write(buffer, 0, read);
+                            }
+                        }
+                    }
                 }
-            } else if (modelManager.isMmprojMissing(modelKey)) {
-                // Prompt user to download companion vision projector for image reasoning
-                new com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
-                        .setTitle("Vision Projector Required")
-                        .setMessage("To analyze images & OCR with " + modelManager.getModelDisplayName(modelKey) + ", download the companion vision projector (" + modelManager.getMmprojSize(modelKey) + ").")
-                        .setPositiveButton("Download Vision", (d, w) -> {
-                            startMmprojDownload();
-                        })
-                        .setNegativeButton("Cancel", (d, w) -> clearSelectedImage())
-                        .show();
+
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    selectedImagePath = destFile.getAbsolutePath();
+                    clearSelectedDocument();
+                    if (ivComposerPreview != null) {
+                        ivComposerPreview.setImageURI(Uri.fromFile(destFile));
+                    }
+                    if (layoutImagePreview != null) {
+                        layoutImagePreview.setVisibility(View.VISIBLE);
+                    }
+
+                    String modelKey = preferenceManager.getSelectedModel();
+                    if (modelManager.isMmprojDownloadedFast(modelKey)) {
+                        if (!aiManager.isVisionModel() && modelManager.isModelDownloadedFast(modelKey)) {
+                            aiManager.loadVisionModel(modelManager.getModelPath(), modelManager.getMmprojPath());
+                        }
+                    } else {
+                        showVisionRequiredDialog(modelKey, false, null, this::clearSelectedImage);
+                    }
+                });
+            } catch (Exception e) {
+                Log.e(TAG, "Failed to save selected image", e);
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        Toast.makeText(this, "Failed to load selected image", Toast.LENGTH_SHORT).show();
+                    }
+                });
             }
-        } catch (Exception e) {
-            Log.e(TAG, "Failed to cache selected image", e);
-            // Toast.makeText(this, "Failed to load selected image", Toast.LENGTH_SHORT).show();
-        }
+        });
     }
 
     private void clearSelectedImage() {
@@ -1300,10 +1396,16 @@ public class MainActivity extends AppCompatActivity {
                     cachedMemories.clear();
                     cachedMemories.addAll(memoryStrings);
                     aiManager.setMemories(memoryStrings);
-                    // Toast.makeText(MainActivity.this, "Added to AI memory", Toast.LENGTH_SHORT).show();
+                    if (!isFinishing() && !isDestroyed()) {
+                        Toast.makeText(MainActivity.this, "Added to AI memory", Toast.LENGTH_SHORT).show();
+                    }
                 });
             } else {
-                // runOnUiThread(() -> Toast.makeText(MainActivity.this, "Already in memory", Toast.LENGTH_SHORT).show());
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        Toast.makeText(MainActivity.this, "Already in memory", Toast.LENGTH_SHORT).show();
+                    }
+                });
             }
         });
     }
@@ -1526,6 +1628,14 @@ public class MainActivity extends AppCompatActivity {
     // Release resources when the activity is destroyed.
 
     @Override
+    protected void onPause() {
+        super.onPause();
+        if (isListening) {
+            stopVoiceRecognition();
+        }
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         if (aiManager != null) {
@@ -1545,6 +1655,7 @@ public class MainActivity extends AppCompatActivity {
                 aiManager.setMaxTokens(preferenceManager.getMaxTokens());
                 aiManager.setTemperature(preferenceManager.getTemperature());
                 aiManager.setContextWindow(preferenceManager.getContextWindow());
+                aiManager.setThinkingMode(preferenceManager.getThinkingMode());
             }
         }
 
@@ -1554,21 +1665,9 @@ public class MainActivity extends AppCompatActivity {
         // (e.g. from the drawer) without switching away from it.
         refreshSessionTitleIfManual();
 
-        if (preferenceManager != null) {
-            long activeId = preferenceManager.getActiveDownloadId();
-            if (activeId != -1) {
-                if (currentDownloadId == -1) {
-                    currentDownloadId = activeId;
-                    startProgressPolling();
-                }
-            } else {
-                if (currentDownloadId != -1) {
-                    stopProgressPolling();
-                    currentDownloadId = -1;
-                }
-            }
+        if (downloadCoordinator != null) {
+            downloadCoordinator.syncState();
         }
-
         checkModelStatus();
 
         updateTokenCount(messageInput != null ? messageInput.getText().toString() : "");
@@ -1576,10 +1675,12 @@ public class MainActivity extends AppCompatActivity {
 
     private void cancelGeneration() {
         if (isGenerating) {
+            activeUiGenerationToken++;
+            flushOrClearPendingStreamUpdate();
             aiManager.cancelInference();
             setGeneratingState(false);
 
-            // Finalize active message if present
+            // Finalize active message while preserving any partial text already streamed
             if (!messageList.isEmpty()) {
                 int lastIdx = messageList.size() - 1;
                 Message lastMsg = messageList.get(lastIdx);
@@ -1592,14 +1693,17 @@ public class MainActivity extends AppCompatActivity {
                         chatAdapter.notifyItemRemoved(lastIdx);
                     }
                 } else if (lastMsg.getType() == Message.TYPE_AI) {
+                    // Flush StringBuilder text cleanly and re-bind finalized state (shows action buttons)
+                    lastMsg.getText();
                     chatAdapter.notifyItemChanged(lastIdx);
                 }
 
                 // Persist current state asynchronously
+                final String sessionIdToSave = currentSessionId;
                 String title = getActiveSessionTitle();
                 List<Message> copyListForDb = deepCopyMessageList(messageList);
                 dbExecutor.execute(() -> {
-                    historyManager.saveSession(new ChatSession(currentSessionId, title, System.currentTimeMillis()), copyListForDb);
+                    historyManager.saveSession(new ChatSession(sessionIdToSave, title, System.currentTimeMillis()), copyListForDb);
                 });
             }
         }
@@ -1621,24 +1725,22 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
-        stopProgressPolling();
+        if (downloadCoordinator != null) {
+            downloadCoordinator.removeListener(downloadListener);
+        }
+        flushOrClearPendingStreamUpdate();
         if (speechRecognizer != null) {
             try {
                 speechRecognizer.destroy();
             } catch (Exception ignored) {}
             speechRecognizer = null;
         }
-        try {
-            unregisterReceiver(onDownloadComplete);
-        } catch (Exception e) {
-            Log.w(TAG, "Receiver already unregistered");
-        }
-        // AIManager and dbExecutor are managed as application-scoped singletons by NexApplication.
+        // AIManager, dbExecutor, and downloadCoordinator are managed as application-scoped singletons by NexApplication.
     }
 
     private void startVoiceRecognition() {
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            // Toast.makeText(this, "Speech recognition not available on this device", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "Speech recognition not available on this device", Toast.LENGTH_SHORT).show();
             return;
         }
 
@@ -1821,7 +1923,7 @@ public class MainActivity extends AppCompatActivity {
         TextView tvCharCount = findViewById(R.id.tv_char_count);
         if (tvCharCount != null) {
             int estTokens = estimateContextTokens(currentInput);
-            tvCharCount.setText(estTokens + " / 2048");
+            tvCharCount.setText(estTokens + " / 4096");
             tvCharCount.setVisibility(View.VISIBLE);
         }
     }

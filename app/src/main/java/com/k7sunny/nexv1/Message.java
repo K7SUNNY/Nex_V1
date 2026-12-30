@@ -6,6 +6,7 @@ public class Message {
     public static final int TYPE_TYPING = 2;
 
     private String text;
+    private StringBuilder streamingBuffer = null;
     private int type;
     private boolean isActionsVisible = false;
     private String memoryTag = null;
@@ -39,7 +40,7 @@ public class Message {
     }
 
     public Message(Message other) {
-        this.text = other.text;
+        this.text = other.getText();
         this.type = other.type;
         this.isActionsVisible = other.isActionsVisible;
         this.isThinkingExpanded = other.isThinkingExpanded;
@@ -58,11 +59,24 @@ public class Message {
     }
 
     public String getText() {
+        if (streamingBuffer != null) {
+            text = streamingBuffer.toString();
+            streamingBuffer = null;
+        }
         return text;
     }
 
     public void setText(String text) {
+        this.streamingBuffer = null;
         this.text = text;
+    }
+
+    public void appendText(String token) {
+        if (token == null || token.isEmpty()) return;
+        if (streamingBuffer == null) {
+            streamingBuffer = new StringBuilder(text != null ? text : "");
+        }
+        streamingBuffer.append(token);
     }
 
     public int getType() {

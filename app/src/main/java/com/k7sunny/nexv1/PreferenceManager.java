@@ -15,10 +15,16 @@ public class PreferenceManager {
     public static final String PERSONA_SUMMARIZER = "summarizer";
     public static final String PERSONA_CUSTOM = "custom";
 
+    public static final String THINKING_OFF = "off";
+    public static final String THINKING_AUTO = "auto";
+    public static final String THINKING_ON = "on";
+    private static final String KEY_THINKING_MODE = "thinking_mode";
+
     public static final String PROMPT_GENERAL =
             "You are Nex, an offline AI assistant. "
             + "Be direct and concise. Answer the user's questions helpfully. "
-            + "If the user shares personal information, remember it for context.";
+            + "If the user shares personal information, remember it for context. "
+            + "Avoid unnecessary preambles, conversational filler, or self-evident disclaimers.";
 
     public static final String PROMPT_CODE =
             "You are Nex, a software engineering assistant. "
@@ -145,7 +151,7 @@ public class PreferenceManager {
 
     public int getMaxTokens() {
         int val = prefs.getInt("max_tokens", 2048);
-        if (val < 512) {
+        if (val < 256) {
             val = 2048;
             setMaxTokens(val);
         }
@@ -180,6 +186,27 @@ public class PreferenceManager {
         prefs.edit().putInt("context_window", size).apply();
     }
 
+    public String getThinkingMode() {
+        String mode = prefs.getString(KEY_THINKING_MODE, THINKING_OFF);
+        if (THINKING_AUTO.equals(mode) || THINKING_ON.equals(mode)) {
+            return mode;
+        }
+        return THINKING_OFF;
+    }
+
+    public void setThinkingMode(String mode) {
+        if (!THINKING_AUTO.equals(mode) && !THINKING_ON.equals(mode)) {
+            mode = THINKING_OFF;
+        }
+        prefs.edit().putString(KEY_THINKING_MODE, mode).apply();
+    }
+
+    public String getThinkingModeLabel(String mode) {
+        if (THINKING_ON.equals(mode)) return "Always On";
+        if (THINKING_AUTO.equals(mode)) return "Auto (Smart)";
+        return "Off (Fastest)";
+    }
+
     public boolean isMemoryInitialized() {
         return prefs.getBoolean("memory_initialized", false);
     }
@@ -194,6 +221,38 @@ public class PreferenceManager {
 
     public void setActiveDownloadId(long id) {
         prefs.edit().putLong("active_download_id", id).apply();
+    }
+
+    public String getActiveDownloadModelKey() {
+        return prefs.getString("active_download_model_key", null);
+    }
+
+    public String getActiveDownloadAssetType() {
+        return prefs.getString("active_download_asset_type", null);
+    }
+
+    public void setActiveDownloadMeta(long id, String modelKey, String assetType) {
+        prefs.edit()
+                .putLong("active_download_id", id)
+                .putString("active_download_model_key", modelKey)
+                .putString("active_download_asset_type", assetType)
+                .apply();
+    }
+
+    public void clearActiveDownloadMeta() {
+        prefs.edit()
+                .remove("active_download_id")
+                .remove("active_download_model_key")
+                .remove("active_download_asset_type")
+                .apply();
+    }
+
+    public boolean isDownloadWifiOnly() {
+        return prefs.getBoolean("download_wifi_only", false);
+    }
+
+    public void setDownloadWifiOnly(boolean wifiOnly) {
+        prefs.edit().putBoolean("download_wifi_only", wifiOnly).apply();
     }
 
     public boolean isSessionTitleManual(String sessionId) {
